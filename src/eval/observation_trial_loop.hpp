@@ -5,6 +5,8 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <map>
+#include <memory>
 #include <utility>
 #include <vector>
 
@@ -68,6 +70,12 @@ struct ExactResponseScheduleGroup {
   std::vector<double> upper;
 };
 
+struct ExactRankedScheduleGroup {
+  semantic::Index variant_index;
+  std::shared_ptr<const ExactVariantPlan> plan;
+  std::vector<ObservationScheduleEntry> entries;
+};
+
 struct ObservationLikelihoodSchedule {
   std::size_t trial_count{0U};
   std::size_t component_count{0U};
@@ -77,13 +85,13 @@ struct ObservationLikelihoodSchedule {
   std::vector<ObservationScheduleGroup> groups;
   std::vector<ExactResponseScheduleGroup> response_groups;
   std::vector<std::uint8_t> truncated_trials;
-  std::vector<std::vector<ObservationScheduleEntry>> ranked_by_variant;
+  std::vector<ExactRankedScheduleGroup> ranked_groups;
   std::vector<std::size_t> latent_trials;
 };
 
 struct ObservationLikelihoodLaneWorkspace {
   explicit ObservationLikelihoodLaneWorkspace(const std::size_t plan_count)
-      : observation(plan_count), ranked(plan_count) {
+      : observation(plan_count) {
     observation_lanes.reserve(kExactLaneTileSize);
     ranked_lanes.reserve(kExactRankedTrialTileSize);
     active_entries.reserve(kExactLaneTileSize);
@@ -341,7 +349,8 @@ inline void build_observation_likelihood_schedule(
                         ? REAL(VECTOR_ELT(
                               dataSEXP, layout.onset_col))
                         : nullptr;
-  schedule->ranked_by_variant.assign(exact_plans.size(), {});
+  schedule->ranked_groups.clear();
+  std::map<std::pair<semantic::Index, std::vector<semantic::Index>>, std::size_t> ranked_patterns;
   std::vector<std::size_t> contribution_count(
       schedule->trial_count, 0U);
   bool unit_contributions = true;
@@ -414,9 +423,14 @@ inline void build_observation_likelihood_schedule(
           rank_count};
 
       if (rank_count > 1) {
-        schedule->ranked_by_variant[
-            static_cast<std::size_t>(variant_index)]
-            .push_back(entry);
+        std::vector<semantic::Index> codes;
+        for (int rank = 1; rank <= rank_count; ++rank) codes.push_back(schedule->ranked_columns.labels[rank][row]);
+        auto pattern = ranked_patterns.emplace(std::make_pair(variant_index, codes), schedule->ranked_groups.size());
+        if (pattern.second) {
+          auto plan = std::make_shared<const ExactVariantPlan>(compile_exact_observation(exact_plans[variant_index], codes));
+          schedule->ranked_groups.push_back({variant_index, std::move(plan), {}});
+        }
+        schedule->ranked_groups[pattern.first->second].entries.push_back(entry);
         ++contribution_count[trial_index];
         unit_contributions =
             unit_contributions &&
@@ -753,21 +767,16 @@ inline void evaluate_observation_likelihood_trial_values_lanes(
     interval_upper.clear();
   };
   const auto flush_ranked_group = [&]
-      (const std::size_t variant,
+      (const std::size_t group_index,
        const ObservationScheduleEntry *entries) {
     const auto lane_count = ranked_lanes.size();
     if (lane_count == 0U) {
       return;
     }
     exact_ranked_loglik_lanes(
-        exact_plans[variant],
-        ranked_lanes.data(),
-        lane_count,
-        min_ll,
-        &workspace.exact_workspaces.get(
-            exact_plans, static_cast<semantic::Index>(variant)),
-        &ranked_workspaces.get(
-            exact_plans, static_cast<semantic::Index>(variant)),
+        *schedule.ranked_groups[group_index].plan,
+        ranked_lanes.data(), lane_count, min_ll,
+        &ranked_workspaces.get(group_index, schedule.ranked_groups[group_index].plan),
         &values);
     consume_values(lane_count, entries);
     ranked_lanes.clear();
@@ -876,13 +885,13 @@ inline void evaluate_observation_likelihood_trial_values_lanes(
         nullptr);
   }
 
-  for (std::size_t variant = 0U;
-       variant < schedule.ranked_by_variant.size();
-       ++variant) {
+  for (std::size_t group_index = 0U; group_index < schedule.ranked_groups.size(); ++group_index) {
+    const auto &group = schedule.ranked_groups[group_index];
+    const auto variant = group.variant_index;
     active_entries.clear();
     ranked_lanes.clear();
     const ObservationScheduleEntry *entries = nullptr;
-    for (const auto &entry : schedule.ranked_by_variant[variant]) {
+    for (const auto &entry : group.entries) {
       if (!overwrite_unmasked) {
         if (!trial_is_selected(ok, entry.trial_index)) {
           if (direct_trial_values) {
@@ -908,11 +917,11 @@ inline void evaluate_observation_likelihood_trial_values_lanes(
         active_entries.push_back(&entry);
       }
       if (ranked_lanes.size() == kExactRankedTrialTileSize) {
-        flush_ranked_group(variant, entries);
+        flush_ranked_group(group_index, entries);
         entries = nullptr;
       }
     }
-    flush_ranked_group(variant, entries);
+    flush_ranked_group(group_index, entries);
   }
 
   if (!direct_trial_values) {

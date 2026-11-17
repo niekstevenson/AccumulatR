@@ -100,63 +100,6 @@ inline semantic::Index compile_outcome_probability_root(
           CompiledMathValueKind::Scalar));
 }
 
-inline void mark_sequence_expr_upper_bounds_for_scenario(
-    ExactVariantBuildState *plan,
-    const ExactSymbolicTransitionScenario &scenario) {
-  for (const auto &guard :
-       scenario.transition.readiness.guards) {
-    if (guard.kind != ExactTransitionGuardKind::ExprBefore) {
-      continue;
-    }
-    const auto expr_id = guard.subject_id;
-    if (expr_id != semantic::kInvalidIndex &&
-        static_cast<std::size_t>(expr_id) <
-            plan->sequence.expr_upper_bound_used.size()) {
-      plan->sequence.expr_upper_bound_used[
-          static_cast<std::size_t>(expr_id)] = 1U;
-    }
-  }
-}
-
-inline void compile_sequence_plan(
-    ExactVariantBuildState *plan,
-    const std::vector<ExactTargetCompetitorPlan> &competitor_plans) {
-  const auto expr_count = plan->program.expr_kind.size();
-  plan->sequence.expr_upper_bound_used.assign(expr_count, 0U);
-  plan->sequence.expr_cdf_roots.assign(
-      expr_count,
-      semantic::kInvalidIndex);
-  for (const auto &outcome : plan->outcomes) {
-    for (const auto &scenario : outcome.scenarios) {
-      mark_sequence_expr_upper_bounds_for_scenario(plan, scenario);
-    }
-  }
-  for (const auto &target_plan : competitor_plans) {
-    for (const auto &competitor : target_plan.competitors) {
-      for (const auto &scenario : competitor.scenarios) {
-        mark_sequence_expr_upper_bounds_for_scenario(plan, scenario);
-      }
-    }
-  }
-  for (semantic::Index expr_id = 0;
-       expr_id < static_cast<semantic::Index>(expr_count);
-       ++expr_id) {
-    if (plan->sequence.expr_upper_bound_used[
-            static_cast<std::size_t>(expr_id)] == 0U) {
-      continue;
-    }
-    const auto node_id =
-        compile_expr_value_node_raw(
-            plan,
-            expr_id,
-            CompiledMathValueKind::Cdf,
-            static_cast<semantic::Index>(CompiledMathTimeSlot::Observed),
-            0);
-    plan->sequence.expr_cdf_roots[static_cast<std::size_t>(expr_id)] =
-        compiled_math_make_root(&plan->compiled_math, node_id);
-  }
-}
-
 inline void compile_finite_response_distribution_roots(
     ExactVariantBuildState *plan) {
   if (plan->compiled_outcomes.empty()) {
@@ -220,57 +163,6 @@ inline std::vector<ExactCompiledOutcomePlan> compile_exact_outcome_plans(
     ExactCompiledOutcomePlan compiled_outcome;
     compiled_outcome.total_probability_root_id =
         compile_outcome_probability_root(plan, compile_context);
-    compiled_outcome.transitions.reserve(compile_context.scenarios.size());
-    compiled_outcome.transition_readiness_slots.reserve(
-        compile_context.scenarios.size());
-    for (std::size_t scenario_idx = 0;
-         scenario_idx < compile_context.scenarios.size();
-         ++scenario_idx) {
-      ExactCompiledTransitionPlan transition;
-      transition.probability_root_id =
-          compile_context.scenarios[scenario_idx].probability_root_id;
-      transition.release_source_id =
-          compile_context.scenarios[scenario_idx].transition.release_source_id;
-      const auto readiness_offset = static_cast<semantic::Index>(
-          compiled_outcome.readiness_root_slot_by_item.size());
-      for (const auto &guard :
-           compile_context.scenarios[scenario_idx]
-               .transition.readiness.guards) {
-        if (guard.kind == ExactTransitionGuardKind::SourceBefore) {
-          transition.readiness_source_ids.push_back(guard.subject_id);
-        } else if (guard.kind == ExactTransitionGuardKind::ExprBefore) {
-          transition.readiness_expr_ids.push_back(guard.subject_id);
-          const auto root_id =
-              guard.subject_id == semantic::kInvalidIndex ||
-                      static_cast<std::size_t>(guard.subject_id) >=
-                          plan->sequence.expr_cdf_roots.size()
-                  ? semantic::kInvalidIndex
-                  : plan->sequence.expr_cdf_roots[
-                        static_cast<std::size_t>(guard.subject_id)];
-          semantic::Index root_slot = semantic::kInvalidIndex;
-          if (root_id != semantic::kInvalidIndex) {
-            const auto existing = std::find(
-                compiled_outcome.readiness_root_ids.begin(),
-                compiled_outcome.readiness_root_ids.end(),
-                root_id);
-            if (existing == compiled_outcome.readiness_root_ids.end()) {
-              root_slot = static_cast<semantic::Index>(
-                  compiled_outcome.readiness_root_ids.size());
-              compiled_outcome.readiness_root_ids.push_back(root_id);
-            } else {
-              root_slot = static_cast<semantic::Index>(std::distance(
-                  compiled_outcome.readiness_root_ids.begin(), existing));
-            }
-          }
-          compiled_outcome.readiness_root_slot_by_item.push_back(root_slot);
-        }
-      }
-      compiled_outcome.transition_readiness_slots.push_back(ExactIndexSpan{
-          readiness_offset,
-          static_cast<semantic::Index>(transition.readiness_expr_ids.size())});
-      compiled_outcome.transitions.push_back(std::move(transition));
-    }
-
     compile_outcome_terminal_roots(&plan->compiled_math,
         compiled_outcome.total_probability_root_id, &compiled_outcome.terminal_probability_root_id,
         &compiled_outcome.terminal_survival_root_id);

@@ -23,8 +23,8 @@ per accumulator per trial, in the order accumulators were added to the model.}
 complete \code{trials}/\code{racer} blocks in model order. It may supply per-trial
 \code{component} and per-accumulator \code{onset} values. Repeat a component label
 across all rows of its trial; \code{NA} draws a component from the mixture.
-An onset value replaces a fixed onset or adds a delay to a chained onset;
-\code{NA} uses the onset specified in the model.}
+An onset value replaces a fixed onset or adds a nonnegative delay to a
+chained onset; \code{NA} uses the onset specified in the model.}
 
 \item{seed}{Optional seed passed to \code{\link[=set.seed]{set.seed()}}. If \code{NULL}, use the current
 state of R's random-number generator.}

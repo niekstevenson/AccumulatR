@@ -278,8 +278,8 @@
 #' are numbered consecutively in input order. To supply accumulator-specific
 #' onsets, include `trials` and `racer` columns with one complete accumulator
 #' block per trial in model order. Repeat each trial's response and component
-#' values across its block. An `onset` replaces a fixed onset or adds an offset
-#' to a chained onset. Omit it to use model defaults.
+#' values across its block. An `onset` replaces a fixed onset or adds a
+#' nonnegative delay to a chained onset. Omit it to use model defaults.
 #'
 #' **Mixtures.** A nonmissing `component` label conditions on that component.
 #' An omitted or `NA` label averages over the model's mixture probabilities.
@@ -378,6 +378,11 @@ prepare_data <- function(structure, data_df, compress = FALSE) {
     data_df$onset <- rep(unname(acc_onset), times = n_trials)
   } else if (!is.numeric(data_df$onset) || any(!is.finite(data_df$onset))) {
     stop("Data column 'onset' must contain finite numbers", call. = FALSE)
+  }
+  chained <- vapply(prep_eval_base$accumulators,
+    function(acc) identical(acc$onset_spec$kind, "after"), logical(1))
+  if (any(chained) && any(data_df$onset[rep(chained, times = n_trials)] < 0)) {
+    stop("Data onset offsets for after() must be nonnegative delays", call. = FALSE)
   }
   outcome_levels <- unique(names(prep_eval_base$outcomes))
   for (rank in seq_len(rank_info$max_rank)) {

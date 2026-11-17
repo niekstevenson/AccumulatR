@@ -107,12 +107,9 @@ public:
         row_maps_(capacity, nullptr),
         row_offsets_(capacity, 0),
         shared_started_(capacity, nullptr),
-        sequence_states_(capacity, nullptr),
-        initial_sequence_states_(capacity, nullptr),
         active_row_maps_(row_maps_.data()),
         active_row_offsets_(row_offsets_.data()),
-        active_shared_started_(shared_started_.data()),
-        active_sequence_states_(sequence_states_.data()) {}
+        active_shared_started_(shared_started_.data()) {}
 
   void bind_matrix(const ParamMatrixView &matrix,
                    const std::size_t lane_count) noexcept {
@@ -127,7 +124,6 @@ public:
     advance_physical_row_epoch();
     active_shared_started_ = shared_started_.data();
     uniform_shared_started_ = nullptr;
-    active_sequence_states_ = sequence_states_.data();
   }
 
   void bind_initial_batch(
@@ -149,14 +145,11 @@ public:
     }
     active_shared_started_ = nullptr;
     uniform_shared_started_ = shared_started;
-    active_sequence_states_ = initial_sequence_states_.data();
   }
 
   void bind_lane(const std::size_t lane,
-                 const ExactSequenceState &sequence_state,
                  const ParamView &params,
                  const std::uint8_t *shared_started) noexcept {
-    sequence_states_[lane] = &sequence_state;
     row_maps_[lane] = params.row_map;
     row_offsets_[lane] = params.row_offset;
     shared_started_[lane] = shared_started;
@@ -188,72 +181,6 @@ public:
         plan_.leaf_trigger_index[leaf],
         nrow_,
         plan_.leaf_descriptors[leaf].onset_abs_value};
-  }
-
-  bool sequence_bounds_inactive(
-      const std::size_t lane,
-      const semantic::Index source_id) const noexcept {
-    const auto *sequence = active_sequence_states_[lane];
-    if (sequence == nullptr || !sequence->has_history) {
-      return true;
-    }
-    if (sequence->lower_bound > 0.0) {
-      return false;
-    }
-    if (source_id == semantic::kInvalidIndex) {
-      return true;
-    }
-    const auto source = static_cast<std::size_t>(source_id);
-    return !std::isfinite(sequence->exact_times[source]) &&
-           !std::isfinite(sequence->upper_bounds[source]);
-  }
-
-  double sequence_lower_bound(const std::size_t lane) const noexcept {
-    const auto *sequence = active_sequence_states_[lane];
-    return sequence != nullptr && sequence->has_history
-               ? sequence->lower_bound
-               : 0.0;
-  }
-
-  double sequence_exact_time(
-      const std::size_t lane,
-      const semantic::Index source_id) const noexcept {
-    const auto *sequence = active_sequence_states_[lane];
-    if (sequence == nullptr || !sequence->has_history ||
-        source_id == semantic::kInvalidIndex) {
-      return std::numeric_limits<double>::quiet_NaN();
-    }
-    const auto source = static_cast<std::size_t>(source_id);
-    return sequence->exact_times[source];
-  }
-
-  double sequence_upper_bound(
-      const std::size_t lane,
-      const semantic::Index source_id) const noexcept {
-    const auto *sequence = active_sequence_states_[lane];
-    if (sequence == nullptr || !sequence->has_history ||
-        source_id == semantic::kInvalidIndex) {
-      return std::numeric_limits<double>::infinity();
-    }
-    const auto source = static_cast<std::size_t>(source_id);
-    return sequence->upper_bounds[source];
-  }
-
-  bool expr_upper_bound(const std::size_t lane,
-                        const semantic::Index expr_id,
-                        ExactTimedExprUpperBound *out) const noexcept {
-    const auto *sequence = active_sequence_states_[lane];
-    if (sequence == nullptr || expr_id == semantic::kInvalidIndex) {
-      return false;
-    }
-    const auto expr = static_cast<std::size_t>(expr_id);
-    const double time = sequence->expr_upper_bounds[expr];
-    const double normalizer = sequence->expr_upper_normalizers[expr];
-    if (!std::isfinite(time) || !(normalizer > 0.0)) {
-      return false;
-    }
-    *out = ExactTimedExprUpperBound{expr_id, time, normalizer};
-    return true;
   }
 
   void prepare_normalizers() const {
@@ -307,15 +234,12 @@ private:
   std::vector<const int *> row_maps_;
   std::vector<int> row_offsets_;
   std::vector<const std::uint8_t *> shared_started_;
-  std::vector<const ExactSequenceState *> sequence_states_;
-  std::vector<const ExactSequenceState *> initial_sequence_states_;
   const int *active_physical_rows_{nullptr};
   std::size_t active_physical_row_stride_{0U};
   const int *const *active_row_maps_{nullptr};
   const int *active_row_offsets_{nullptr};
   std::size_t active_lane_count_{0U};
   const std::uint8_t *const *active_shared_started_{nullptr};
-  const ExactSequenceState *const *active_sequence_states_{nullptr};
 };
 
 template <typename Lanes>

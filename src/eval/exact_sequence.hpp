@@ -5,6 +5,7 @@
 
 #include "eval_query.hpp"
 #include "exact_step_distribution.hpp"
+#include "exact_observation_compiler.hpp"
 #include "trial_data.hpp"
 #include "../compile/exact_evaluation_program_lowering.hpp"
 
@@ -40,11 +41,6 @@ inline ExactTrialColumns make_exact_trial_columns(
             layout.time_cols[static_cast<std::size_t>(rank)]));
   }
   return columns;
-}
-
-inline semantic::Index exact_trial_view_outcome_code(const ExactTrialView &view,
-                                                     const std::size_t rank_idx) {
-  return view.columns->labels[rank_idx + 1U][view.row];
 }
 
 inline double exact_trial_view_rt(const ExactTrialView &view,
@@ -236,86 +232,6 @@ inline void exact_terminal_no_response_probability_lanes(
   }
 }
 
-inline void advance_exact_sequence_state(
-    ExactSequenceState &state,
-    const ExactCompiledTransitionPlan &transition,
-    const double observed_time,
-    const std::vector<double> &ready_expr_normalizers) {
-  state.has_history = true;
-  state.lower_bound = observed_time;
-  if (transition.release_source_id != semantic::kInvalidIndex) {
-    state.exact_times[static_cast<std::size_t>(transition.release_source_id)] =
-        observed_time;
-  }
-  for (const auto source_id : transition.readiness_source_ids) {
-    auto &upper = state.upper_bounds[static_cast<std::size_t>(source_id)];
-    upper = std::isfinite(upper) ? std::min(upper, observed_time)
-                                 : observed_time;
-  }
-  for (std::size_t i = 0; i < transition.readiness_expr_ids.size(); ++i) {
-    const auto expr_id = transition.readiness_expr_ids[i];
-    const double normalizer = ready_expr_normalizers[i];
-    if (!(normalizer > 0.0) || !std::isfinite(normalizer)) {
-      continue;
-    }
-    auto &upper =
-        state.expr_upper_bounds[static_cast<std::size_t>(expr_id)];
-    if (std::isfinite(upper) && upper <= observed_time) {
-      continue;
-    }
-    upper = observed_time;
-    state.expr_upper_normalizers[static_cast<std::size_t>(expr_id)] =
-        normalizer;
-  }
-}
-
-inline bool exact_sequence_states_equal(const ExactSequenceState &lhs,
-                                        const ExactSequenceState &rhs) {
-  if (lhs.has_history != rhs.has_history ||
-      lhs.lower_bound != rhs.lower_bound) {
-    return false;
-  }
-  for (std::size_t i = 0; i < lhs.exact_times.size(); ++i) {
-    const bool lhs_na = std::isnan(lhs.exact_times[i]);
-    const bool rhs_na = std::isnan(rhs.exact_times[i]);
-    if (lhs_na || rhs_na) {
-      if (lhs_na != rhs_na) {
-        return false;
-      }
-      continue;
-    }
-    if (lhs.exact_times[i] != rhs.exact_times[i]) {
-      return false;
-    }
-  }
-  for (std::size_t i = 0; i < lhs.upper_bounds.size(); ++i) {
-    if (lhs.upper_bounds[i] != rhs.upper_bounds[i]) {
-      return false;
-    }
-  }
-  for (std::size_t i = 0; i < lhs.expr_upper_bounds.size(); ++i) {
-    if (lhs.expr_upper_bounds[i] != rhs.expr_upper_bounds[i]) {
-      return false;
-    }
-  }
-  for (std::size_t i = 0; i < lhs.expr_upper_normalizers.size(); ++i) {
-    if (lhs.expr_upper_normalizers[i] != rhs.expr_upper_normalizers[i]) {
-      return false;
-    }
-  }
-  return true;
-}
-
-inline ExactSequenceState &ranked_sequence_state_slot(
-    std::vector<ExactSequenceState> *states,
-    const ExactVariantPlan &plan,
-    const std::size_t index) {
-  while (states->size() <= index) {
-    states->push_back(make_exact_sequence_state(plan));
-  }
-  return (*states)[index];
-}
-
 struct ExactRankedLane {
   ExactRankedLane(const ParamMatrixView &parameter_matrix,
                   const int *row_map,
@@ -328,425 +244,56 @@ struct ExactRankedLane {
   ExactTrialView observation;
 };
 
-struct ExactRankedLaneState {
-  ExactTriggerState trigger;
-  std::vector<std::uint8_t> used_outcomes;
-  semantic::Index pending_target{semantic::kInvalidIndex};
-  double pending_time{0.0};
-  bool trigger_active{false};
-  bool rank_pending{false};
-};
-
-struct ExactRankedLaneFrontierEntry {
-  std::size_t trial_index{0U};
-  double probability{0.0};
-  semantic::Index state_index{semantic::kInvalidIndex};
-};
-
-struct ExactRankedWorkItem {
-  std::size_t trial_index{0U};
-  semantic::Index state_index{semantic::kInvalidIndex};
-  double frontier_probability{0.0};
-};
-
 constexpr std::size_t kExactRankedTrialTileSize = 256U;
 
-struct ExactRankedLaneWorkspace {
-  explicit ExactRankedLaneWorkspace(const ExactVariantPlan &plan)
-      : candidate_state(make_exact_sequence_state(plan)),
-        trial_states(kExactRankedTrialTileSize),
-        work_by_outcome(plan.compiled_outcomes.size()) {
-    totals.reserve(kExactRankedTrialTileSize);
-    next_frontier_head_by_trial.resize(
-        kExactRankedTrialTileSize, std::numeric_limits<std::size_t>::max());
-    conditional_totals.resize(kExactRankedTrialTileSize, 0.0);
-  }
-
-  void ensure_trials(const std::size_t lane_count) {
-    totals.assign(lane_count, 0.0);
-  }
-
-  ExactSequenceState candidate_state;
-  std::vector<ExactRankedLaneState> trial_states;
-  std::vector<ExactRankedLaneFrontierEntry> frontier;
-  std::vector<ExactRankedLaneFrontierEntry> next_frontier;
-  std::vector<ExactSequenceState> states;
-  std::vector<ExactSequenceState> next_states;
-  std::size_t next_state_count{0U};
-  std::vector<std::size_t> next_frontier_head_by_trial;
-  std::vector<std::size_t> next_frontier_links;
-  std::vector<double> conditional_totals;
-  std::vector<ExactRankedWorkItem> work;
-  std::vector<std::vector<std::size_t>> work_by_outcome;
-  std::vector<double> totals;
-  std::vector<double> transition_values;
-  std::vector<double> readiness_values;
-  std::vector<double> transition_normalizers;
-  std::vector<double> trigger_weights;
-};
-
 struct ExactRankedLaneWorkspacePool {
-  explicit ExactRankedLaneWorkspacePool(const std::size_t plan_count)
-      : workspaces(plan_count) {}
-
-  ExactRankedLaneWorkspace &get(
-      const std::vector<ExactVariantPlan> &plans,
-      const semantic::Index variant_index) {
-    const auto position = static_cast<std::size_t>(variant_index);
-    if (!workspaces[position]) {
-      workspaces[position] =
-          std::make_unique<ExactRankedLaneWorkspace>(plans[position]);
+  struct Entry {
+    std::shared_ptr<const ExactVariantPlan> plan;
+    std::unique_ptr<ExactStepLaneWorkspace> workspace;
+  };
+  ExactStepLaneWorkspace &get(std::size_t index, const std::shared_ptr<const ExactVariantPlan> &plan) {
+    if (entries.size() <= index) entries.resize(index + 1U);
+    auto &entry = entries[index];
+    if (entry.plan != plan) {
+      entry.workspace = std::make_unique<ExactStepLaneWorkspace>(*plan);
+      entry.plan = plan;
     }
-    return *workspaces[position];
+    return *entry.workspace;
   }
-
-  std::vector<std::unique_ptr<ExactRankedLaneWorkspace>> workspaces;
+  std::vector<Entry> entries;
 };
-
-inline void reset_exact_ranked_tile(
-    const ExactVariantPlan &plan,
-    const ExactRankedLane *lanes,
-    const std::size_t lane_count,
-    const ExactCompiledTriggerState &compiled_trigger,
-    const ExactSequenceState &initial_state,
-    ExactRankedLaneWorkspace *workspace) {
-  workspace->frontier.clear();
-  workspace->next_frontier.clear();
-  workspace->next_state_count = 0U;
-  const bool fixed_weight = compiled_trigger.weight_terms.empty();
-  if (!fixed_weight) {
-    exact_compiled_trigger_state_weights_lanes(
-        plan,
-        lanes,
-        lane_count,
-        compiled_trigger,
-        &workspace->trigger_weights);
-  }
-  const auto *shared_started =
-      exact_compiled_trigger_shared_started(plan, compiled_trigger);
-  for (std::size_t lane_index = 0U;
-       lane_index < lane_count;
-       ++lane_index) {
-    auto &state = workspace->trial_states[lane_index];
-    state.trigger = ExactTriggerState{
-        fixed_weight ? 1.0
-                     : workspace->trigger_weights[lane_index],
-        shared_started};
-    state.trigger_active = state.trigger.weight > 0.0;
-    state.rank_pending = false;
-    state.pending_target = semantic::kInvalidIndex;
-    state.used_outcomes.assign(plan.compiled_outcomes.size(), 0U);
-    if (!state.trigger_active) {
-      continue;
-    }
-    const auto state_index = workspace->frontier.size();
-    ranked_sequence_state_slot(
-        &workspace->states, plan, state_index) = initial_state;
-    workspace->frontier.push_back(ExactRankedLaneFrontierEntry{
-        lane_index,
-        1.0,
-        static_cast<semantic::Index>(state_index)});
-  }
-}
-
-inline void build_exact_ranked_work(
-    const ExactVariantPlan &plan,
-    const ExactRankedLane *lanes,
-    const std::size_t lane_count,
-    const std::size_t rank_index,
-    ExactRankedLaneWorkspace *workspace) {
-  workspace->work.clear();
-  workspace->next_frontier.clear();
-  workspace->next_frontier_links.clear();
-  workspace->next_state_count = 0U;
-  std::fill_n(
-      workspace->next_frontier_head_by_trial.begin(),
-      lane_count,
-      std::numeric_limits<std::size_t>::max());
-  std::fill_n(
-      workspace->conditional_totals.begin(), lane_count, 0.0);
-  for (auto &group : workspace->work_by_outcome) {
-    group.clear();
-  }
-  for (const auto &entry : workspace->frontier) {
-    if (entry.probability > 0.0) {
-      workspace->conditional_totals[entry.trial_index] += entry.probability;
-    }
-  }
-  for (std::size_t lane_index = 0; lane_index < lane_count; ++lane_index) {
-    auto &state = workspace->trial_states[lane_index];
-    state.rank_pending = false;
-    if (!state.trigger_active) {
-      continue;
-    }
-    if (rank_index >=
-        static_cast<std::size_t>(
-            lanes[lane_index].observation.rank_count)) {
-      workspace->totals[lane_index] +=
-          state.trigger.weight * workspace->conditional_totals[lane_index];
-      state.trigger_active = false;
-      continue;
-    }
-    const auto outcome_code = exact_trial_view_outcome_code(
-        lanes[lane_index].observation, rank_index);
-    const auto target = plan.outcome_index_by_code[
-        static_cast<std::size_t>(outcome_code)];
-    if (target == semantic::kInvalidIndex) {
-      state.trigger_active = false;
-      continue;
-    }
-    state.rank_pending = true;
-    state.pending_target = target;
-    state.pending_time = exact_trial_view_rt(
-        lanes[lane_index].observation, rank_index);
-  }
-  for (const auto &entry : workspace->frontier) {
-    const auto lane_index = entry.trial_index;
-    if (!(entry.probability > 0.0)) {
-      continue;
-    }
-    const auto &state = workspace->trial_states[lane_index];
-    if (!state.trigger_active || !state.rank_pending) {
-      continue;
-    }
-    const auto work_index = workspace->work.size();
-    workspace->work.push_back(ExactRankedWorkItem{
-        lane_index, entry.state_index, entry.probability});
-    workspace->work_by_outcome[
-        static_cast<std::size_t>(state.pending_target)].push_back(work_index);
-  }
-}
-
-inline void evaluate_exact_ranked_work_group(
-    const ExactVariantPlan &plan,
-    const ExactRankedLane *lanes,
-    const semantic::Index target,
-    const std::vector<std::size_t> &group,
-    ExactStepLaneWorkspace *step,
-    ExactRankedLaneWorkspace *workspace) {
-  const auto target_position = static_cast<std::size_t>(target);
-  const auto &outcome = plan.compiled_outcomes[target_position];
-  auto &step_inputs = step->step_inputs;
-  for (std::size_t tile_start = 0U;
-       tile_start < group.size();
-       tile_start += kExactLaneTileSize) {
-    const auto tile_count =
-        std::min(kExactLaneTileSize, group.size() - tile_start);
-    step_inputs.clear();
-    for (std::size_t tile_lane = 0U;
-         tile_lane < tile_count;
-         ++tile_lane) {
-      const auto &work = workspace->work[group[tile_start + tile_lane]];
-      auto &trial_state = workspace->trial_states[work.trial_index];
-      step_inputs.push_back(ExactStepLaneInput{
-          &lanes[work.trial_index].params,
-          trial_state.trigger.shared_started,
-          &workspace->states[static_cast<std::size_t>(work.state_index)],
-          trial_state.pending_time,
-          &trial_state.used_outcomes});
-    }
-    evaluate_exact_ranked_step_lanes(
-        plan,
-        step_inputs.data(),
-        tile_count,
-        target,
-        step,
-        &workspace->transition_values,
-        &workspace->readiness_values);
-
-    for (std::size_t transition_index = 0U;
-         transition_index < outcome.transitions.size();
-         ++transition_index) {
-      const auto &transition = outcome.transitions[transition_index];
-      const auto readiness_span =
-          outcome.transition_readiness_slots[transition_index];
-      for (std::size_t tile_lane = 0U;
-           tile_lane < tile_count;
-           ++tile_lane) {
-        const auto &work = workspace->work[group[tile_start + tile_lane]];
-        auto &trial_state = workspace->trial_states[work.trial_index];
-        const double transition_probability =
-            workspace->transition_values[
-                transition_index * tile_count + tile_lane];
-        if (!(transition_probability > 0.0)) {
-          continue;
-        }
-        const double probability =
-            work.frontier_probability * transition_probability;
-        if (!(probability > 0.0)) {
-          continue;
-        }
-        const auto &current_state = workspace->states[
-            static_cast<std::size_t>(work.state_index)];
-        workspace->candidate_state = current_state;
-
-        workspace->transition_normalizers.clear();
-        workspace->transition_normalizers.reserve(
-            static_cast<std::size_t>(readiness_span.size));
-        for (semantic::Index i = 0; i < readiness_span.size; ++i) {
-          const auto root_slot = outcome.readiness_root_slot_by_item[
-              static_cast<std::size_t>(readiness_span.offset + i)];
-          workspace->transition_normalizers.push_back(
-              root_slot == semantic::kInvalidIndex
-                  ? 0.0
-                  : workspace->readiness_values[
-                        static_cast<std::size_t>(root_slot) * tile_count +
-                        tile_lane]);
-        }
-        advance_exact_sequence_state(
-            workspace->candidate_state,
-            transition,
-            trial_state.pending_time,
-            workspace->transition_normalizers);
-        bool merged = false;
-        auto existing_index =
-            workspace->next_frontier_head_by_trial[work.trial_index];
-        while (existing_index != std::numeric_limits<std::size_t>::max()) {
-          auto &existing = workspace->next_frontier[existing_index];
-          if (exact_sequence_states_equal(
-                  workspace->next_states[
-                      static_cast<std::size_t>(existing.state_index)],
-                  workspace->candidate_state)) {
-            existing.probability += probability;
-            merged = true;
-            break;
-          }
-          existing_index = workspace->next_frontier_links[existing_index];
-        }
-        if (!merged) {
-          const auto candidate_index = workspace->next_state_count;
-          auto &candidate_state = ranked_sequence_state_slot(
-              &workspace->next_states, plan, candidate_index);
-          std::swap(candidate_state, workspace->candidate_state);
-          ++workspace->next_state_count;
-          const auto new_index = workspace->next_frontier.size();
-          workspace->next_frontier.push_back(
-              ExactRankedLaneFrontierEntry{
-                  work.trial_index,
-                  probability,
-                  static_cast<semantic::Index>(candidate_index)});
-          workspace->next_frontier_links.push_back(
-              workspace->next_frontier_head_by_trial[work.trial_index]);
-          workspace->next_frontier_head_by_trial[work.trial_index] = new_index;
-        }
-      }
-    }
-  }
-}
-
-inline void finish_exact_ranked_rank(
-    const std::size_t lane_count,
-    ExactRankedLaneWorkspace *workspace) {
-  for (std::size_t lane_index = 0U;
-       lane_index < lane_count;
-       ++lane_index) {
-    auto &state = workspace->trial_states[lane_index];
-    if (!state.trigger_active || !state.rank_pending) {
-      continue;
-    }
-    if (workspace->next_frontier_head_by_trial[lane_index] ==
-        std::numeric_limits<std::size_t>::max()) {
-      state.trigger_active = false;
-      continue;
-    }
-    state.used_outcomes[
-        static_cast<std::size_t>(state.pending_target)] = 1U;
-  }
-  workspace->frontier.swap(workspace->next_frontier);
-  workspace->states.swap(workspace->next_states);
-  workspace->next_state_count = 0U;
-}
 
 inline void exact_ranked_loglik_lanes(
-    const ExactVariantPlan &plan,
-    const ExactRankedLane *lanes,
-    const std::size_t lane_count,
-    const double min_ll,
-    ExactStepLaneWorkspace *step,
-    ExactRankedLaneWorkspace *workspace,
-    std::vector<double> *out) {
-  out->assign(lane_count, min_ll);
-  if (lane_count == 0U) {
-    return;
-  }
-  for (std::size_t tile_start = 0U;
-       tile_start < lane_count;
-       tile_start += kExactRankedTrialTileSize) {
-    const auto tile_count =
-        std::min(kExactRankedTrialTileSize, lane_count - tile_start);
-    const auto *tile_lanes = lanes + tile_start;
-    workspace->ensure_trials(tile_count);
-    std::size_t max_rank = 0U;
-    for (std::size_t lane_index = 0U;
-         lane_index < tile_count;
-         ++lane_index) {
-      max_rank = std::max(
-          max_rank,
-          static_cast<std::size_t>(
-              tile_lanes[lane_index].observation.rank_count));
+    const ExactVariantPlan &plan, const ExactRankedLane *lanes,
+    const std::size_t count, const double min_ll,
+    ExactStepLaneWorkspace *workspace, std::vector<double> *out) {
+  out->assign(count, 0.0);
+  auto &inputs = workspace->step_inputs;
+  inputs.resize(count);
+  for (const auto &trigger : plan.trigger_state_table.states) {
+    const auto *started = exact_compiled_trigger_shared_started(plan, trigger);
+    if (!trigger.weight_terms.empty()) {
+      exact_compiled_trigger_state_weights_lanes(plan, lanes, count, trigger, &workspace->trigger_weights);
     }
-
-    for (const auto &compiled_trigger : plan.trigger_state_table.states) {
-      reset_exact_ranked_tile(
-          plan,
-          tile_lanes,
-          tile_count,
-          compiled_trigger,
-          step->initial_state,
-          workspace);
-
-      for (std::size_t rank_index = 0U;
-           rank_index < max_rank;
-           ++rank_index) {
-        build_exact_ranked_work(
-            plan, tile_lanes, tile_count, rank_index, workspace);
-        for (std::size_t target_position = 0U;
-             target_position < workspace->work_by_outcome.size();
-             ++target_position) {
-          const auto &group = workspace->work_by_outcome[target_position];
-          if (group.empty()) {
-            continue;
-          }
-          evaluate_exact_ranked_work_group(
-              plan,
-              tile_lanes,
-              static_cast<semantic::Index>(target_position),
-              group,
-              step,
-              workspace);
-        }
-        finish_exact_ranked_rank(tile_count, workspace);
-      }
-
-      std::fill_n(
-          workspace->conditional_totals.begin(), tile_count, 0.0);
-      for (const auto &entry : workspace->frontier) {
-        if (entry.probability > 0.0) {
-          workspace->conditional_totals[entry.trial_index] +=
-              entry.probability;
-        }
-      }
-      for (std::size_t lane_index = 0U;
-           lane_index < tile_count;
-           ++lane_index) {
-        const auto &state = workspace->trial_states[lane_index];
-        if (state.trigger_active) {
-          workspace->totals[lane_index] +=
-              state.trigger.weight *
-              workspace->conditional_totals[lane_index];
-        }
-      }
+    for (std::size_t lane = 0; lane < count; ++lane) {
+      inputs[lane] = ExactStepLaneInput{&lanes[lane].params, started,
+          exact_trial_view_rt(lanes[lane].observation, plan.observation_time_slots.size() - 1U)};
     }
-
-    for (std::size_t lane_index = 0U;
-         lane_index < tile_count;
-         ++lane_index) {
-      const double total = workspace->totals[lane_index];
-      if (std::isfinite(total) && total > 0.0) {
-        (*out)[tile_start + lane_index] = std::log(total);
+    auto &frame = workspace->prepare(inputs.data(), count);
+    for (std::size_t rank = 0; rank + 1U < plan.observation_time_slots.size(); ++rank) {
+      const auto slot = plan.observation_time_slots[rank];
+      for (std::size_t lane = 0; lane < count; ++lane) {
+        frame.time_values[slot * frame.stride + lane] = exact_trial_view_rt(lanes[lane].observation, rank);
       }
+      frame.time_valid[slot] = 1U;
+    }
+    evaluate_compiled_lane_root(plan, plan.joint_probability_root_id,
+        &workspace->executor, &frame, count, &workspace->root_values);
+    for (std::size_t lane = 0; lane < count; ++lane) {
+      (*out)[lane] += (trigger.weight_terms.empty() ? 1.0 : workspace->trigger_weights[lane]) * workspace->root_values[lane];
     }
   }
+  for (auto &value : *out) value = value > 0.0 && std::isfinite(value) ? std::log(value) : min_ll;
 }
 
 } // namespace detail

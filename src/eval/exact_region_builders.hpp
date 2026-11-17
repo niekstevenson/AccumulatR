@@ -323,7 +323,7 @@ inline void exact_region_append_atom(
 inline bool exact_region_time_is_latent_variable(
     const semantic::Index time_id) noexcept {
   return time_id >
-         static_cast<semantic::Index>(CompiledMathTimeSlot::Zero);
+         static_cast<semantic::Index>(CompiledMathTimeSlot::Infinity);
 }
 
 inline semantic::Index exact_order_region_new_time(
@@ -345,7 +345,7 @@ inline void exact_order_region_reserve_time(
 
 inline bool exact_order_region_time_is_special(
     const semantic::Index time_id) noexcept {
-  return time_id ==
+  return time_id < semantic::kInvalidIndex || time_id ==
              static_cast<semantic::Index>(CompiledMathTimeSlot::Zero) ||
          time_id ==
              static_cast<semantic::Index>(CompiledMathTimeSlot::Observed);

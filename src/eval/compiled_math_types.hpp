@@ -30,11 +30,8 @@ enum class CompiledMathNodeKind : std::uint8_t {
   ClampProbability,
   Complement,
   Negate,
-  IntegralZeroToCurrent,
-  ExprUpperBoundDensity,
-  ExprUpperBoundCdf,
-  OutcomeSelect,
-  IntegralZeroToCurrentRaw,
+  ProbabilityIntegral,
+  Integral,
   TimeGate,
   StrictTimeGate
 };
@@ -48,10 +45,9 @@ enum class CompiledMathExecutionKind : std::uint8_t {
 enum class CompiledMathSourceProductProgramKind : std::uint8_t {
   ConstantZero = 0,
   LeafAbsolute = 1,
-  ExactGate = 2,
-  Conditioned = 3,
-  OnsetConvolution = 4,
-  PoolKOfN = 5
+  OnsetConvolution = 2,
+  PoolKOfN = 3,
+  FixedTime = 4
 };
 
 enum class CompiledSourceChannelKernelKind : std::uint8_t {
@@ -88,11 +84,9 @@ struct CompiledMathNode {
   semantic::Index aux2_id{semantic::kInvalidIndex};
   semantic::Index source_view_id{0};
   CompiledMathIndexSpan children{};
-  std::array<semantic::Index, 2> branch_roots{
-      semantic::kInvalidIndex, semantic::kInvalidIndex};
   semantic::Index source_program_id{semantic::kInvalidIndex};
   semantic::Index integral_kernel_slot{semantic::kInvalidIndex};
-  bool cache_source_program{false};
+  semantic::Index source_cache_slot{semantic::kInvalidIndex};
   double constant{0.0};
 };
 
@@ -100,7 +94,6 @@ struct CompiledMathSourceProductTerm {
   CompiledMathIndexSpan source_value_factors{};
   CompiledMathIndexSpan time_gate_nodes{};
   CompiledMathIndexSpan integral_factor_nodes{};
-  CompiledMathIndexSpan expr_upper_factors{};
   double sign{1.0};
   CompiledMathSourceProductOps source_product_ops{};
 };
@@ -110,38 +103,24 @@ struct CompiledMathSourceProductChannel {
   semantic::Index source_view_id{0};
   semantic::Index time_id{0};
   semantic::Index time_cap_id{semantic::kInvalidIndex};
+  bool cdf_strict{false};
   std::uint8_t required_channels{0U};
   semantic::Index source_product_program_id{semantic::kInvalidIndex};
-  std::uint8_t static_source_view_relation{0U};
 };
 
-constexpr semantic::Index kInitialCertainSourceProgramId{-2};
 
 struct CompiledMathSourceProductProgram {
   CompiledMathSourceProductProgramKind kind{
       CompiledMathSourceProductProgramKind::ConstantZero};
   semantic::Index source_id{semantic::kInvalidIndex};
-  semantic::Index child_program_id{semantic::kInvalidIndex};
   semantic::Index onset_source_program_id{semantic::kInvalidIndex};
   CompiledMathIndexSpan member_programs{};
   semantic::Index leaf_index{semantic::kInvalidIndex};
   std::uint8_t leaf_dist_kind{0U};
   double leaf_onset_lag{0.0};
+  semantic::Index fixed_time_id{semantic::kInvalidIndex};
+  bool cdf_strict{false};
   semantic::Index pool_k{0};
-  std::uint8_t static_source_view_relation{0U};
-  semantic::Index initial_without_pdf_program_id{semantic::kInvalidIndex};
-  semantic::Index initial_with_pdf_program_id{semantic::kInvalidIndex};
-};
-
-enum class CompiledMathIntegralExprUpperMode : std::uint8_t {
-  BeforeScale = 0,
-  AfterOne = 1
-};
-
-struct CompiledMathExprUpperFactor {
-  semantic::Index node_id{semantic::kInvalidIndex};
-  CompiledMathIntegralExprUpperMode mode{
-      CompiledMathIntegralExprUpperMode::BeforeScale};
 };
 
 struct CompiledMathExecutionPlan {
@@ -156,17 +135,17 @@ struct CompiledMathRoot {
   semantic::Index node_id{semantic::kInvalidIndex};
   CompiledMathIndexSpan schedule{};
   CompiledMathExecutionPlan execution{};
-  CompiledMathExecutionPlan initial_execution{};
 };
 
 struct CompiledMathIntegralKernel {
+  bool nonnegative{false};
   semantic::Index root_id{semantic::kInvalidIndex};
   semantic::Index bind_time_id{semantic::kInvalidIndex};
   CompiledMathExecutionPlan execution{};
-  CompiledMathExecutionPlan initial_execution{};
-  // Leaves determining a univariate cumulative integrand (empty if ineligible).
+  // Primitive parameters and free times determining the cumulative integrand.
   std::vector<semantic::Index> cumulative_leaves;
-  std::vector<semantic::Index> support_leaves;
+  std::vector<semantic::Index> cumulative_times;
+  std::vector<semantic::Index> support_programs;
   semantic::Index density_measure{semantic::kInvalidIndex};
   CompiledMathSourceProductOps density_factors{};
 };
@@ -177,6 +156,7 @@ struct CompiledMathSourceValueFactor {
   semantic::Index time_id{0};
   semantic::Index time_cap_id{semantic::kInvalidIndex};
   CompiledMathNodeKind kind{CompiledMathNodeKind::SourceSurvival};
+  bool cdf_strict{false};
   semantic::Index source_product_channel_id{semantic::kInvalidIndex};
 };
 
@@ -186,7 +166,7 @@ struct CompiledMathSourceProductOp {
   semantic::Index time_cap_id{semantic::kInvalidIndex};
   std::uint8_t value_channel_mask{0U};
   std::uint8_t fill_channel_mask{0U};
-  bool cache_result{false};
+  semantic::Index cache_slot{semantic::kInvalidIndex};
 };
 
 struct CompiledMathNodeKey {
@@ -238,10 +218,15 @@ private:
 enum class CompiledMathTimeSlot : semantic::Index {
   Observed = 0,
   Active = 1,
-  Zero = 2
+  Zero = 2,
+  Infinity = 3
 };
 
 struct CompiledMathProgram {
+  // A source view binds shared completion events to integration or observation
+  // times. Private ancestors remain inside their distribution kernels.
+  std::vector<std::vector<std::pair<semantic::Index, semantic::Index>>>
+      source_time_bindings{{}};
   std::vector<CompiledMathNode> nodes;
   std::vector<semantic::Index> child_nodes;
   std::vector<CompiledMathRoot> roots;
@@ -258,13 +243,11 @@ struct CompiledMathProgram {
       source_programs;
   std::vector<semantic::Index>
       source_program_members;
-  std::vector<semantic::Index> source_program_cache_slots;
   semantic::Index source_program_cache_count{0};
   std::vector<semantic::Index> time_gate_nodes;
   std::vector<semantic::Index> integral_factor_nodes;
-  std::vector<CompiledMathExprUpperFactor> expr_upper_factors;
   semantic::Index time_slot_count{
-      static_cast<semantic::Index>(CompiledMathTimeSlot::Zero) + 1U};
+      static_cast<semantic::Index>(CompiledMathTimeSlot::Infinity) + 1U};
   std::unordered_map<
       CompiledMathNodeKey,
       semantic::Index,

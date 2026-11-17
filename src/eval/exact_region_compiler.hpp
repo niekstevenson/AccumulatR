@@ -1294,10 +1294,11 @@ inline bool exact_order_region_apply_transition_order_facts(
       builder);
 }
 
-inline bool exact_order_region_transitions_can_coincide(
+inline bool exact_order_region_transitions_overlap(
     const ExactVariantBuildState &plan,
     const ExactSymbolicTransitionTime &target,
-    const ExactSymbolicTransitionTime &other) {
+    const ExactSymbolicTransitionTime &other,
+    const bool same_time = true) {
   ExactOrderRegionBuilder builder;
   const auto time_id =
       static_cast<semantic::Index>(CompiledMathTimeSlot::Observed);
@@ -1306,13 +1307,14 @@ inline bool exact_order_region_transitions_can_coincide(
   if (!exact_order_region_symbolic_transition_at_time(
           plan, target, time_id, &builder, &target_region) ||
       !exact_order_region_symbolic_transition_at_time(
-          plan, other, time_id, &builder, &other_region)) {
-    throw std::runtime_error("coincident transition lowering failed");
+          plan, other, same_time ? time_id : exact_order_region_new_time(&builder),
+          &builder, &other_region)) {
+    throw std::runtime_error("transition overlap lowering failed");
   }
   auto overlap = exact_order_region_conjoin(target_region, other_region);
   if (!exact_order_region_materialize_relation_factors(
           plan, std::move(overlap), &builder, &overlap)) {
-    throw std::runtime_error("coincident transition expansion failed");
+    throw std::runtime_error("transition overlap expansion failed");
   }
   return exact_order_region_expr_has_positive_measure(std::move(overlap));
 }
@@ -2007,28 +2009,22 @@ inline void exact_complexity_observe_region(
   }
 }
 
-// A conjunction of geometric factors with optional history conditions. History
-// conditions are fixed during a likelihood evaluation; they are not regions in
-// the space of completion times.
-class ExactConditionalRegionCompiler {
+// Partition a conjunction of geometric factors by shared random dependencies.
+class ExactRegionFactorCompiler {
   struct Factor {
     ExactOrderRegionExpr region;
-    std::vector<semantic::Index> outcomes;
     std::vector<std::pair<ExactRegionVarKind, semantic::Index>> dependencies;
   };
-  // The boolean records whether the factor is still conditional.
-  using Ref = std::pair<std::size_t, bool>;
-  using Refs = std::vector<Ref>;
+  using Refs = std::vector<std::size_t>;
 
 public:
-  ExactConditionalRegionCompiler(
+  ExactRegionFactorCompiler(
       ExactVariantBuildState *plan, ExactOrderRegionBuilder builder,
       const ExactProjectionRelationOps &ops)
       : plan_(plan), builder_(builder), ops_(ops) {}
 
-  void append(ExactOrderRegionExpr region,
-              std::vector<semantic::Index> outcomes = {}) {
-    Factor factor{std::move(region), std::move(outcomes), {}};
+  void append(ExactOrderRegionExpr region) {
+    Factor factor{std::move(region), {}};
     const auto add_var = [&](const ExactRegionVar var) {
       if (var.kind == ExactRegionVarKind::Time) {
         if (exact_region_time_is_latent_variable(var.id)) {
@@ -2065,7 +2061,7 @@ public:
   semantic::Index compile() {
     Refs refs;
     for (std::size_t i = 0; i < factors_.size(); ++i) {
-      refs.emplace_back(i, !factors_[i].outcomes.empty());
+      refs.push_back(i);
     }
     return compile(refs);
   }
@@ -2102,13 +2098,11 @@ private:
   }
 
   semantic::Index compile(const Refs &refs) {
-    const auto found = memo_.find(refs);
-    if (found != memo_.end()) return found->second;
     auto &math = plan_->compiled_math;
     if (refs.empty()) return compiled_math_constant(&math, 1.0);
 
     // Partition by random-source support AND free latent times. A fixed
-    // observation time or history predicate does not couple random variables.
+    // observation time does not couple random variables.
     std::vector<std::size_t> parent(refs.size());
     for (std::size_t i = 0; i < parent.size(); ++i) parent[i] = i;
     const auto find = [&](std::size_t i) {
@@ -2120,7 +2114,7 @@ private:
     };
     std::map<std::pair<ExactRegionVarKind, semantic::Index>, std::size_t> owners;
     for (std::size_t i = 0; i < refs.size(); ++i) {
-      for (const auto &dependency : factors_[refs[i].first].dependencies) {
+      for (const auto &dependency : factors_[refs[i]].dependencies) {
         const auto owner = owners.emplace(dependency, i);
         if (!owner.second) parent[find(i)] = find(owner.first->second);
       }
@@ -2137,29 +2131,11 @@ private:
       node = compiled_math_algebra_node(
           &math, CompiledMathNodeKind::Product, std::move(nodes));
     } else {
-      const auto conditional = std::find_if(refs.begin(), refs.end(),
-          [](const Ref &ref) { return ref.second; });
-      if (conditional != refs.end()) {
-        // Branch only inside a dependent component, and repartition after
-        // removing a constraint. Memoization shares identical conjunctions.
-        const auto offset = static_cast<std::size_t>(conditional - refs.begin());
-        auto used = refs;
-        used.erase(used.begin() + offset);
-        auto unused = refs;
-        unused[offset].second = false;
-        const auto used_node = compile(used);
-        const auto unused_node = compile(unused);
-        node = compile_outcome_select_node(
-            plan_, factors_[conditional->first].outcomes, unused_node, used_node);
-      } else {
-        auto region = exact_order_region_one();
-        for (const auto &ref : refs) {
-          region = exact_order_region_conjoin(region, factors_[ref.first].region);
-        }
-        node = project(std::move(region));
-      }
+      auto region = exact_order_region_one();
+      for (const auto ref : refs) region = exact_order_region_conjoin(region, factors_[ref].region);
+      node = project(std::move(region));
     }
-    memo_.emplace(refs, node);
+
     return node;
   }
 
@@ -2167,13 +2143,18 @@ private:
   ExactOrderRegionBuilder builder_;
   ExactProjectionRelationOps ops_;
   std::vector<Factor> factors_;
-  std::map<Refs, semantic::Index> memo_;
 };
 
-inline semantic::Index exact_order_region_probability_root(
+struct ExactOutcomeRegionBranch {
+  ExactOrderRegionExpr target;
+  std::vector<ExactOrderRegionExpr> competitors;
+};
+
+inline std::vector<ExactOutcomeRegionBranch> exact_order_region_scenario_branches(
     ExactVariantBuildState *plan,
     const ExactOutcomeRegionCompileContext &outcome_context,
-    const std::size_t scenario_index) {
+    const std::size_t scenario_index,
+    ExactOrderRegionBuilder *shared_builder) {
   const auto &formula = outcome_context.scenarios[scenario_index];
   // Prove disjointness before introducing a latent readiness time. Sharing a
   // release source alone does not imply that both routes can actually occur.
@@ -2182,12 +2163,12 @@ inline semantic::Index exact_order_region_probability_root(
     const auto &sibling = outcome_context.scenarios[i].transition;
     if (i != scenario_index &&
         sibling.release_source_id == formula.transition.release_source_id &&
-        exact_order_region_transitions_can_coincide(
+        exact_order_region_transitions_overlap(
             *plan, formula.transition, sibling)) {
       overlapping_releases.push_back(i);
     }
   }
-  ExactOrderRegionBuilder builder;
+  auto &builder = *shared_builder;
   std::vector<ExactOrderRegionTargetBranch> target_branches;
   if (!exact_order_region_target_branches(
           *plan, formula.transition,
@@ -2196,11 +2177,7 @@ inline semantic::Index exact_order_region_probability_root(
           &builder, &target_branches)) {
     throw std::runtime_error("exact order-region target branch lowering failed");
   }
-  const ExactProjectionRelationOps ops{
-      exact_order_region_factor_context_overlaps_expr,
-      exact_order_region_expr_relation_can_collapse,
-      exact_order_region_expand_relation_factor};
-  std::vector<semantic::Index> nodes;
+  std::vector<ExactOutcomeRegionBranch> branches;
   for (auto &branch : target_branches) {
     // Shared-release routes describe one event. Retain the route with earliest
     // readiness, using scenario order only when readiness itself is tied.
@@ -2239,11 +2216,27 @@ inline semantic::Index exact_order_region_probability_root(
       }
       competitors.push_back(std::move(non_win));
     }
-    ExactConditionalRegionCompiler compiler(plan, builder, ops);
-    compiler.append(branch.expr);
-    for (std::size_t i = 0; i < competitors.size(); ++i) {
-      compiler.append(std::move(competitors[i]),
-                      outcome_context.competitors[i].outcome_indices);
+    branches.push_back({std::move(branch.expr), std::move(competitors)});
+  }
+  return branches;
+}
+
+inline semantic::Index exact_order_region_probability_root(
+    ExactVariantBuildState *plan,
+    const ExactOutcomeRegionCompileContext &context,
+    const std::size_t scenario) {
+  ExactOrderRegionBuilder builder;
+  auto branches = exact_order_region_scenario_branches(plan, context, scenario, &builder);
+  const ExactProjectionRelationOps ops{
+      exact_order_region_factor_context_overlaps_expr,
+      exact_order_region_expr_relation_can_collapse,
+      exact_order_region_expand_relation_factor};
+  std::vector<semantic::Index> nodes;
+  for (auto &branch : branches) {
+    ExactRegionFactorCompiler compiler(plan, builder, ops);
+    compiler.append(std::move(branch.target));
+    for (std::size_t i = 0; i < branch.competitors.size(); ++i) {
+      compiler.append(std::move(branch.competitors[i]));
     }
     nodes.push_back(compiler.compile());
   }

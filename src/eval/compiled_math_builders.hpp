@@ -54,12 +54,14 @@ inline semantic::Index compiled_math_source_node(
     const semantic::Index source_id,
     const semantic::Index time_id = 0,
     const semantic::Index source_view_id = 0,
-    const semantic::Index time_cap_id = semantic::kInvalidIndex) {
+    const semantic::Index time_cap_id = semantic::kInvalidIndex,
+    const bool cdf_strict = false) {
   CompiledMathNodeKey key;
   key.kind = kind;
   key.subject_id = source_id;
   key.time_id = time_id;
   key.aux_id = time_cap_id;
+  key.aux2_id = cdf_strict ? 1 : semantic::kInvalidIndex;
   key.source_view_id = source_view_id;
   if (kind == CompiledMathNodeKind::SourcePdf) {
     key.value_kind = CompiledMathValueKind::Pdf;
@@ -71,11 +73,42 @@ inline semantic::Index compiled_math_source_node(
   return compiled_math_intern_node(program, std::move(key));
 }
 
+inline semantic::Index compiled_math_source_view(CompiledMathProgram *program,
+    std::vector<std::pair<semantic::Index, semantic::Index>> bindings) {
+  std::sort(bindings.begin(), bindings.end());
+  bindings.erase(std::unique(bindings.begin(), bindings.end()), bindings.end());
+  auto &views = program->source_time_bindings;
+  const auto found = std::find(views.begin(), views.end(), bindings);
+  if (found != views.end()) return static_cast<semantic::Index>(found - views.begin());
+  views.push_back(std::move(bindings));
+  return static_cast<semantic::Index>(views.size() - 1U);
+}
+
 inline semantic::Index compiled_math_algebra_node(
     CompiledMathProgram *program,
     const CompiledMathNodeKind kind,
     std::vector<semantic::Index> children,
     const CompiledMathValueKind value_kind = CompiledMathValueKind::Scalar) {
+  if (kind == CompiledMathNodeKind::Product) {
+    std::vector<semantic::Index> factors;
+    for (std::size_t i = 0; i < children.size(); ++i) {
+      const auto &child = program->nodes[children[i]];
+      if (child.kind == CompiledMathNodeKind::Constant) {
+        if (child.constant == 0.0) return children[i];
+        if (child.constant == 1.0) continue;
+      }
+      if (child.kind == kind) {
+        children.insert(children.end(), program->child_nodes.begin() + child.children.offset,
+                        program->child_nodes.begin() + child.children.offset + child.children.size);
+      } else factors.push_back(children[i]);
+    }
+    children = std::move(factors);
+  } else if (kind == CompiledMathNodeKind::Sum || kind == CompiledMathNodeKind::CleanSignedSum) {
+    children.erase(std::remove_if(children.begin(), children.end(), [&](semantic::Index id) {
+      const auto &node = program->nodes[id];
+      return node.kind == CompiledMathNodeKind::Constant && node.constant == 0.0;
+    }), children.end());
+  }
   if (children.empty()) {
     if (kind == CompiledMathNodeKind::Product) {
       return compiled_math_constant(program, 1.0);
@@ -150,18 +183,21 @@ inline bool compiled_math_depends_on_integral_scope(
     const semantic::Index time_id, const semantic::Index source_view_id = 0) {
   const auto &node = program.nodes[node_id];
   if (compiled_math_is_integral_node(node.kind)) {
-    return node.time_id == time_id ||
+    return node.time_id == time_id || node.aux_id == time_id ||
         (compiled_math_integral_bind_time_id(node) != time_id &&
          compiled_math_depends_on_integral_scope(program,
              program.roots[node.subject_id].node_id, time_id));
   }
   if (compiled_math_is_source_value_node(node.kind) &&
       source_view_id != 0 && node.source_view_id == 0) return true;
+  if (compiled_math_is_source_value_node(node.kind)) {
+    for (const auto &binding : program.source_time_bindings[node.source_view_id]) {
+      if (binding.second == time_id) return true;
+    }
+  }
   if (compiled_math_is_source_value_node(node.kind) ||
       node.kind == CompiledMathNodeKind::TimeGate ||
-      node.kind == CompiledMathNodeKind::StrictTimeGate ||
-      node.kind == CompiledMathNodeKind::ExprUpperBoundDensity ||
-      node.kind == CompiledMathNodeKind::ExprUpperBoundCdf) {
+      node.kind == CompiledMathNodeKind::StrictTimeGate) {
     if (node.time_id == time_id || node.aux_id == time_id) return true;
   }
   for (semantic::Index i = 0; i < node.children.size; ++i) {
@@ -172,29 +208,38 @@ inline bool compiled_math_depends_on_integral_scope(
 }
 
 inline void compiled_math_partition_integrand(
-    const CompiledMathProgram &program, const semantic::Index node_id,
+    CompiledMathProgram *program, const semantic::Index node_id,
     const semantic::Index upper_time, const semantic::Index bind_time,
     std::vector<semantic::Index> *inside,
     std::vector<semantic::Index> *outside, bool *stripped_gate,
-    const semantic::Index source_view_id) {
-  const auto &node = program.nodes[node_id];
-  // The quadrature domain already enforces 0 < s < upper.
+    const semantic::Index source_view_id,
+    const semantic::Index lower_time_id = static_cast<semantic::Index>(CompiledMathTimeSlot::Zero)) {
+  const auto node = program->nodes[node_id];
+  // Quadrature already enforces the explicit integration bounds.
   if ((node.kind == CompiledMathNodeKind::TimeGate ||
        node.kind == CompiledMathNodeKind::StrictTimeGate) &&
-      upper_time != bind_time &&
-      node.time_id == upper_time && node.aux_id == bind_time) {
+      ((upper_time != bind_time && node.time_id == upper_time && node.aux_id == bind_time) ||
+       (lower_time_id != semantic::kInvalidIndex && node.time_id == bind_time && node.aux_id == lower_time_id))) {
     *stripped_gate = true;
     compiled_math_partition_integrand(program,
-        program.child_nodes[node.children.offset], upper_time, bind_time,
-        inside, outside, stripped_gate, source_view_id);
+        program->child_nodes[node.children.offset], upper_time, bind_time,
+        inside, outside, stripped_gate, source_view_id, lower_time_id);
+  } else if (node.kind == CompiledMathNodeKind::TimeGate || node.kind == CompiledMathNodeKind::StrictTimeGate) {
+    const auto condition = (node.kind == CompiledMathNodeKind::TimeGate
+        ? compiled_math_time_gate_node : compiled_math_strict_time_gate_node)(
+            program, compiled_math_constant(program, 1.0), node.time_id, node.aux_id, CompiledMathValueKind::Scalar);
+    (node.time_id == bind_time || node.aux_id == bind_time ? inside : outside)->push_back(condition);
+    compiled_math_partition_integrand(program,
+        program->child_nodes[node.children.offset], upper_time, bind_time,
+        inside, outside, stripped_gate, source_view_id, lower_time_id);
   } else if (node.kind == CompiledMathNodeKind::Product) {
     for (semantic::Index i = 0; i < node.children.size; ++i) {
       compiled_math_partition_integrand(program,
-          program.child_nodes[node.children.offset + i], upper_time, bind_time,
-          inside, outside, stripped_gate, source_view_id);
+          program->child_nodes[node.children.offset + i], upper_time, bind_time,
+          inside, outside, stripped_gate, source_view_id, lower_time_id);
     }
   } else {
-    (compiled_math_depends_on_integral_scope(program, node_id, bind_time, source_view_id)
+    (compiled_math_depends_on_integral_scope(*program, node_id, bind_time, source_view_id)
          ? inside : outside)->push_back(node_id);
   }
 }
@@ -205,30 +250,37 @@ inline semantic::Index compiled_math_integral_node(
     const semantic::Index integrand_root_id,
     const semantic::Index time_id = 0,
     const semantic::Index source_view_id = 0,
-    const semantic::Index bind_time_id = semantic::kInvalidIndex) {
+    const semantic::Index bind_time_id = semantic::kInvalidIndex,
+    const semantic::Index lower_time_id = static_cast<semantic::Index>(CompiledMathTimeSlot::Zero)) {
+  if (lower_time_id != semantic::kInvalidIndex && lower_time_id == time_id)
+    return compiled_math_constant(program, 0.0);
+  const auto integrand = program->roots[integrand_root_id].node_id;
+  if (program->nodes[integrand].kind == CompiledMathNodeKind::Constant &&
+      program->nodes[integrand].constant == 0.0) return integrand;
   const auto bind = bind_time_id == semantic::kInvalidIndex ? time_id : bind_time_id;
   std::vector<semantic::Index> inside, outside;
   bool stripped_gate = false;
-  compiled_math_partition_integrand(*program,
+  compiled_math_partition_integrand(program,
       program->roots[integrand_root_id].node_id, time_id, bind, &inside, &outside,
-      &stripped_gate, source_view_id);
+      &stripped_gate, source_view_id, lower_time_id);
   const auto root = outside.empty() && !stripped_gate ? integrand_root_id
       : compiled_math_make_root(program, compiled_math_algebra_node(
             program, CompiledMathNodeKind::Product, std::move(inside)));
   CompiledMathNodeKey key;
-  key.kind = outside.empty() ? kind : CompiledMathNodeKind::IntegralZeroToCurrentRaw;
-  key.value_kind = key.kind == CompiledMathNodeKind::IntegralZeroToCurrent
+  key.kind = outside.empty() ? kind : CompiledMathNodeKind::Integral;
+  key.value_kind = key.kind == CompiledMathNodeKind::ProbabilityIntegral
       ? CompiledMathValueKind::Cdf : CompiledMathValueKind::Scalar;
   key.subject_id = root;
   key.time_id = time_id;
   key.aux2_id = bind_time_id;
+  key.aux_id = lower_time_id;
   key.source_view_id = source_view_id;
   const auto integral = compiled_math_intern_node(program, std::move(key));
   if (outside.empty()) return integral;
   outside.push_back(integral);
   const auto product = compiled_math_algebra_node(
       program, CompiledMathNodeKind::Product, std::move(outside));
-  return kind == CompiledMathNodeKind::IntegralZeroToCurrent
+  return kind == CompiledMathNodeKind::ProbabilityIntegral
       ? compiled_math_unary_node(program, CompiledMathNodeKind::ClampProbability,
                                 product, CompiledMathValueKind::Cdf)
       : product;
@@ -245,11 +297,9 @@ inline void compiled_math_append_schedule_node(
   }
   (*visited)[pos] = 1U;
   const auto &node = program.nodes[pos];
-  if (node.kind != CompiledMathNodeKind::OutcomeSelect) {
-    for (semantic::Index i = 0; i < node.children.size; ++i) {
-      const auto child_id = program.child_nodes[node.children.offset + i];
-      compiled_math_append_schedule_node(program, child_id, visited, schedule);
-    }
+  for (semantic::Index i = 0; i < node.children.size; ++i) {
+    const auto child_id = program.child_nodes[node.children.offset + i];
+    compiled_math_append_schedule_node(program, child_id, visited, schedule);
   }
   schedule->push_back(node_id);
 }
@@ -285,11 +335,9 @@ inline void compiled_math_release_planning_fields(
     CompiledMathProgram *program) {
   for (auto &kernel : program->integral_kernels) {
     kernel.execution.source_value_factors = CompiledMathIndexSpan{};
-    kernel.initial_execution.source_value_factors = CompiledMathIndexSpan{};
   }
   for (auto &root : program->roots) {
     root.execution.source_value_factors = CompiledMathIndexSpan{};
-    root.initial_execution.source_value_factors = CompiledMathIndexSpan{};
   }
   for (auto &term : program->source_product_terms) {
     term.source_value_factors = CompiledMathIndexSpan{};

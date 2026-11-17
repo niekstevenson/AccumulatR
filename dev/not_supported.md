@@ -17,10 +17,9 @@ as in `first_of(all_of("go", none_of("stop")), "alternative")`.
 
 ## Ranked responses
 
-With `n_outcomes > 1`, each outcome must directly name an accumulator or pool.
-Chained onsets are supported. The following are unsupported:
+With `n_outcomes > 1`, outcomes can name accumulators or pools or use logical
+rules. Shared and pooled onsets are supported. The following are unsupported:
 
-- logical outcome expressions such as `all_of()`, `first_of()`, or `inhibit()`;
 - `guess` and `map_outcome_to` observation options;
 - multiple labels for the same deterministic event source, including a
   singleton pool that aliases an accumulator;
@@ -43,4 +42,5 @@ response label or use `NA` when the label is unknown.
 
 `after()` can refer to an accumulator or pool. Outcome labels cannot be onset
 sources, and onset dependencies must be acyclic. Its additional lag must be
-finite and nonnegative.
+finite and nonnegative. Per-trial offsets on chained onsets must also be
+nonnegative.

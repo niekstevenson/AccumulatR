@@ -32,7 +32,6 @@ struct ExactSymbolicTransitionTime {
   ExactTransitionGuardSet readiness;
   ExactTransitionGuardSet guards;
   std::vector<ExactSourceOrderFact> source_order_facts;
-  semantic::Index source_view_id{0};
   ExactRelationTemplate relation_template;
 };
 

@@ -30,10 +30,9 @@ inline bool probability_integrand_matches(const CompiledMathProgram &program,
   if (bind != observed && compiled_math_depends_on_integral_scope(program, root, observed)) return false;
   std::vector<CompiledMathSourceProductTermBuild> terms;
   bool clean = false;
-  if (!compiled_math_expand_source_product_terms(program, root, 1.0, true, &terms, &clean) ||
+  if (!compiled_math_expand_source_product_terms(program, root, 1.0, &terms, &clean) ||
       terms.size() != 1 || terms[0].sign != 1.0 ||
       !terms[0].integral_factor_nodes.empty() || !terms[0].time_gate_nodes.empty() ||
-      !terms[0].expr_upper_factors.empty() ||
       terms[0].source_value_nodes.size() != factors.size()) return false;
   std::vector<bool> matched(factors.size(), false);
   for (const auto id : terms[0].source_value_nodes) {
@@ -62,11 +61,10 @@ inline std::vector<semantic::Index> probability_pair_sources(
   std::vector<CompiledMathSourceProductTermBuild> terms;
   bool clean = false;
   if (!compiled_math_expand_source_product_terms(program,
-          program.roots[node.subject_id].node_id, 1.0, true, &terms, &clean) ||
+          program.roots[node.subject_id].node_id, 1.0, &terms, &clean) ||
       terms.size() != 1 || terms[0].sign != 1.0 ||
       terms[0].source_value_nodes.size() != 2 ||
-      !terms[0].integral_factor_nodes.empty() || !terms[0].time_gate_nodes.empty() ||
-      !terms[0].expr_upper_factors.empty()) return {};
+      !terms[0].integral_factor_nodes.empty() || !terms[0].time_gate_nodes.empty()) return {};
   auto pair = terms[0].source_value_nodes;
   if (program.nodes[pair[1]].kind == CompiledMathNodeKind::SourcePdf) std::swap(pair[0], pair[1]);
   if (program.nodes[pair[0]].kind != CompiledMathNodeKind::SourcePdf ||
@@ -85,7 +83,7 @@ inline semantic::Index probability_complement_node(CompiledMathProgram *program,
   const auto node = program->nodes[id];
   if (node.kind == CompiledMathNodeKind::SourceCdf) return compiled_math_source_node(
       program, CompiledMathNodeKind::SourceSurvival, node.subject_id,
-      node.time_id, node.source_view_id, node.aux_id);
+      node.time_id, node.source_view_id, node.aux_id, node.aux2_id == 1);
   const auto pair = probability_pair_sources(*program, id);
   if (!pair.empty()) {
     const auto a = program->nodes[pair[0]].subject_id;
@@ -102,7 +100,7 @@ inline semantic::Index probability_complement_node(CompiledMathProgram *program,
     const auto integrand = compiled_math_algebra_node(program, CompiledMathNodeKind::Product,
         {fb, compiled_math_source_node(program, other, a)});
     const auto reverse = compiled_math_integral_node(program,
-        CompiledMathNodeKind::IntegralZeroToCurrentRaw,
+        CompiledMathNodeKind::Integral,
         compiled_math_make_root(program, integrand), node.time_id, 0, node.time_id);
     // Integrate the complementary ordering directly, rather than subtracting
     // a probability near one. The boundary retains source failure probability.
@@ -172,16 +170,13 @@ inline void compile_outcome_terminal_roots(CompiledMathProgram *program,
     if (node.kind == CompiledMathNodeKind::SourcePdf && node.time_id == observed &&
         node.aux_id == semantic::kInvalidIndex && node.source_view_id == 0)
       return compiled_math_source_node(program, CompiledMathNodeKind::SourceCdf, node.subject_id);
-    return compiled_math_integral_node(program, CompiledMathNodeKind::IntegralZeroToCurrentRaw,
+    return compiled_math_integral_node(program, CompiledMathNodeKind::Integral,
                                       root, observed, 0, observed);
   };
   std::vector<CompiledMathSourceProductTermBuild> terms;
   bool clean = false;
   if (!compiled_math_expand_source_product_terms(*program,
-          program->roots[density_root].node_id, 1.0, true, &terms, &clean) ||
-      std::any_of(terms.begin(), terms.end(), [](const auto &term) {
-        return !term.expr_upper_factors.empty();
-      })) {
+          program->roots[density_root].node_id, 1.0, &terms, &clean)) {
     const auto node = integrate(density_root);
     *probability = compiled_math_make_root(program, node);
     *survival = compiled_math_make_root(program, probability_complement_node(program, node));

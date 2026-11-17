@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <limits>
 #include <vector>
 
 #include "compiled_math_types.hpp"
@@ -64,13 +65,13 @@ struct CompiledLaneFrame {
     const auto zero =
         static_cast<std::size_t>(CompiledMathTimeSlot::Zero);
     std::fill_n(time_values.data() + zero * stride, stride, 0.0);
+    std::fill_n(time_values.data() + static_cast<std::size_t>(CompiledMathTimeSlot::Infinity) * stride,
+                stride, std::numeric_limits<double>::infinity());
     source_lanes.resize(stride, 0);
-    used_outcomes.resize(stride, nullptr);
   }
 
   void begin(const std::size_t required_lanes) {
     ensure(required_lanes);
-    has_sequence_history = false;
     source_lanes_identity = true;
     advance_epoch(&cache_current_epoch, &cache_epoch);
     advance_epoch(&source_program_current_epoch, &source_program_epoch);
@@ -78,6 +79,7 @@ struct CompiledLaneFrame {
     const auto zero =
         static_cast<std::size_t>(CompiledMathTimeSlot::Zero);
     time_valid[zero] = 1U;
+    time_valid[static_cast<std::size_t>(CompiledMathTimeSlot::Infinity)] = 1U;
   }
 
   std::size_t source_program_pos(const semantic::Index program_id,
@@ -130,12 +132,6 @@ struct CompiledLaneFrame {
               ? parent_lanes[lane]
               : parent.source_lanes[parent_lanes[lane]]);
     }
-    if (parent.has_sequence_history) {
-      for (std::size_t lane = 0; lane < count; ++lane) {
-        used_outcomes[lane] = parent.used_outcomes[parent_lanes[lane]];
-      }
-    }
-    has_sequence_history = parent.has_sequence_history;
   }
 
   void set_time_plane(const semantic::Index time_id,
@@ -151,7 +147,6 @@ struct CompiledLaneFrame {
   std::size_t integral_cache_count{0U};
   std::size_t time_count{0U};
   std::size_t source_program_count{0U};
-  bool has_sequence_history{false};
   bool source_lanes_identity{true};
 
   std::vector<double> node_values;
@@ -169,7 +164,6 @@ struct CompiledLaneFrame {
   std::vector<double> time_values;
   std::vector<std::uint8_t> time_valid;
   std::vector<semantic::Index> source_lanes;
-  std::vector<const std::vector<std::uint8_t> *> used_outcomes;
 
 private:
   template <typename T>

@@ -12,11 +12,6 @@
 namespace accumulatr::eval {
 namespace detail {
 
-struct ExactTriggerState {
-  double weight{1.0};
-  const std::uint8_t *shared_started{nullptr};
-};
-
 struct ExactCompiledTriggerWeightTerm {
   semantic::Index leaf_index{semantic::kInvalidIndex};
   std::uint8_t shared_started{2U};
@@ -32,15 +27,6 @@ struct ExactCompiledTriggerStateTable {
   std::vector<ExactCompiledTriggerWeightTerm> weight_terms;
   std::vector<std::uint8_t> shared_started_values;
   semantic::Index trigger_count{0};
-};
-
-struct ExactSequenceState {
-  bool has_history{false};
-  double lower_bound{0.0};
-  std::vector<double> exact_times;
-  std::vector<double> upper_bounds;
-  std::vector<double> expr_upper_bounds;
-  std::vector<double> expr_upper_normalizers;
 };
 
 struct ExactExprKernel {
@@ -83,12 +69,6 @@ inline bool supports_overlap(const std::vector<semantic::Index> &lhs,
     *left < *right ? ++left : ++right;
   }
   return false;
-}
-
-inline bool support_contains_source(const std::vector<semantic::Index> &support,
-                                    const semantic::Index source_id) {
-  return source_id != semantic::kInvalidIndex &&
-         std::binary_search(support.begin(), support.end(), source_id);
 }
 
 class ExactSupportBuilder {

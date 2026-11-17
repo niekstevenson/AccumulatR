@@ -5,10 +5,6 @@
 namespace accumulatr::eval {
 namespace detail {
 
-inline semantic::Index compile_source_view_id(
-    ExactVariantBuildState *plan,
-    const ExactRelationTemplate &relation_template);
-
 inline const std::vector<semantic::Index> &planned_source_support_for_id(
     const ExactVariantBuildState &plan,
     const semantic::Index source_id) {
@@ -17,12 +13,6 @@ inline const std::vector<semantic::Index> &planned_source_support_for_id(
     return plan.leaf_supports[static_cast<std::size_t>(source_id)];
   }
   return plan.pool_supports[static_cast<std::size_t>(source_id - leaf_count)];
-}
-
-inline bool source_id_is_pool(const ExactVariantBuildState &plan,
-                              const semantic::Index source_id) {
-  const auto leaf_count = plan.program.layout.n_leaves;
-  return source_id >= leaf_count && source_id < plan.source_count;
 }
 
 inline bool append_transition_guard(
@@ -377,111 +367,6 @@ inline bool append_source_truth_constraints(
       scenario);
 }
 
-inline void append_unique_source_id(std::vector<semantic::Index> *source_ids,
-                                    const semantic::Index source_id) {
-  if (source_id == semantic::kInvalidIndex ||
-      std::find(source_ids->begin(), source_ids->end(), source_id) !=
-          source_ids->end()) {
-    return;
-  }
-  source_ids->push_back(source_id);
-}
-
-inline bool scenario_sources_supported(
-    const ExactVariantBuildState &plan,
-    const ExactSymbolicTransitionScenario &scenario) {
-  std::vector<semantic::Index> referenced_sources;
-  referenced_sources.reserve(
-      1U +
-      scenario.transition.readiness.guards.size() +
-      scenario.transition.guards.guards.size());
-  append_unique_source_id(
-      &referenced_sources,
-      scenario.transition.release_source_id);
-  for (const auto &guard :
-       scenario.transition.readiness.guards) {
-    if (guard.kind == ExactTransitionGuardKind::SourceBefore) {
-      append_unique_source_id(&referenced_sources, guard.subject_id);
-    }
-  }
-  for (const auto &guard : scenario.transition.guards.guards) {
-    if (guard.kind == ExactTransitionGuardKind::SourceAfter) {
-      append_unique_source_id(&referenced_sources, guard.subject_id);
-    }
-  }
-
-  for (std::size_t i = 0; i < referenced_sources.size(); ++i) {
-    const auto lhs = referenced_sources[i];
-    const auto &lhs_support = planned_source_support_for_id(plan, lhs);
-    for (std::size_t j = i + 1U; j < referenced_sources.size(); ++j) {
-      const auto rhs = referenced_sources[j];
-      if (supports_overlap(lhs_support, planned_source_support_for_id(plan, rhs))) {
-        return false;
-      }
-    }
-  }
-
-  const auto &relation_template = scenario.transition.relation_template;
-  for (std::size_t constraint_idx = 0;
-       constraint_idx < relation_template.source_ids.size();
-       ++constraint_idx) {
-    const auto source_id = relation_template.source_ids[constraint_idx];
-    if (!source_id_is_pool(plan, source_id)) {
-      continue;
-    }
-    const auto &forced_support = planned_source_support_for_id(plan, source_id);
-    for (std::size_t other_idx = constraint_idx + 1U;
-         other_idx < relation_template.source_ids.size();
-         ++other_idx) {
-      const auto other_source_id = relation_template.source_ids[other_idx];
-      if (other_source_id == source_id || !source_id_is_pool(plan, other_source_id)) {
-        continue;
-      }
-      if (supports_overlap(
-              forced_support,
-              planned_source_support_for_id(plan, other_source_id))) {
-        return false;
-      }
-    }
-    for (const auto referenced_source_id : referenced_sources) {
-      if (referenced_source_id == source_id) {
-        continue;
-      }
-      if (supports_overlap(
-              forced_support,
-              planned_source_support_for_id(plan, referenced_source_id))) {
-        return false;
-      }
-    }
-    // An aggregate-safe pool is one atomic event everywhere in the model.
-    // Expressions may reuse that same event; the region compiler retains
-    // their shared source bounds rather than treating them as independent.
-    const auto pool_idx = static_cast<std::size_t>(
-        source_id - plan.program.layout.n_leaves);
-    if (plan.pool_transition_can_stay_aggregate[pool_idx] != 0U) {
-      continue;
-    }
-    for (const auto &guard :
-         scenario.transition.readiness.guards) {
-      if (guard.kind == ExactTransitionGuardKind::ExprBefore &&
-          supports_overlap(
-              forced_support,
-              plan.expr_supports[static_cast<std::size_t>(guard.subject_id)])) {
-          return false;
-      }
-    }
-    for (const auto &guard : scenario.transition.guards.guards) {
-      if (guard.kind == ExactTransitionGuardKind::ExprAfter &&
-          supports_overlap(
-              forced_support,
-              plan.expr_supports[static_cast<std::size_t>(guard.subject_id)])) {
-          return false;
-      }
-    }
-  }
-  return true;
-}
-
 inline bool expand_member_subsets(
     const std::vector<semantic::Index> &members,
     const int k,
@@ -533,9 +418,7 @@ inline std::vector<ExactSymbolicTransitionScenario> build_source_transition_scen
             plan, source_id, ExactRelation::At, &scenario)) {
       return out;
     }
-    if (scenario_sources_supported(plan, scenario)) {
-      out.push_back(std::move(scenario));
-    }
+    out.push_back(std::move(scenario));
     return out;
   }
 
@@ -549,8 +432,7 @@ inline std::vector<ExactSymbolicTransitionScenario> build_source_transition_scen
   if (plan.pool_transition_can_stay_aggregate[pool_idx] != 0U) {
     auto scenario = make_source_release_transition_scenario(source_id);
     if (append_source_truth_constraints(
-            plan, source_id, ExactRelation::At, &scenario) &&
-        scenario_sources_supported(plan, scenario)) {
+            plan, source_id, ExactRelation::At, &scenario)) {
       out.push_back(std::move(scenario));
     }
     return out;
@@ -607,9 +489,7 @@ inline std::vector<ExactSymbolicTransitionScenario> build_source_transition_scen
       if (!ok) {
         continue;
       }
-      if (scenario_sources_supported(plan, scenario)) {
-        out.push_back(std::move(scenario));
-      }
+      out.push_back(std::move(scenario));
     }
   }
   return out;
@@ -697,8 +577,7 @@ inline std::vector<ExactSymbolicTransitionScenario> build_logical_transition_sce
             // prerequisites, not a requirement that the release happened earlier.
             for (const auto &tied : child_scenarios[other]) {
               auto coincident = branch;
-              if (merge_coincident_transition_requirements(&coincident, tied) &&
-                  scenario_sources_supported(plan, coincident)) {
+              if (merge_coincident_transition_requirements(&coincident, tied)) {
                 next.push_back(std::move(coincident));
               }
             }
@@ -740,7 +619,7 @@ inline std::vector<ExactSymbolicTransitionScenario> build_logical_transition_sce
                   &scenario);
             }
           }
-          if (ok && scenario_sources_supported(plan, scenario)) {
+          if (ok) {
             next.push_back(std::move(scenario));
           }
         }
@@ -820,7 +699,7 @@ inline std::vector<ExactSymbolicTransitionScenario> build_expr_transition_scenar
             ExactRelation::After,
             &scenario);
       }
-      if (supported && scenario_sources_supported(plan, scenario)) {
+      if (supported) {
         out.push_back(std::move(scenario));
       }
     }
@@ -879,8 +758,6 @@ finalize_symbolic_transition_scenarios(
   for (auto &scenario : scenarios) {
     canonicalize_transition_relation_template(
         &scenario.transition.relation_template);
-    scenario.transition.source_view_id =
-        compile_source_view_id(plan, scenario.transition.relation_template);
   }
   return scenarios;
 }

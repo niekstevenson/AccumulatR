@@ -105,23 +105,6 @@ inline void exact_complexity_finalize(ExactVariantBuildState *plan) {
       exact_complexity_max_integral_depth(program);
 }
 
-inline void compile_source_product_channel_fields(
-    ExactVariantBuildState *plan,
-    CompiledMathSourceProductChannel *channel) {
-  if (channel->source_id != semantic::kInvalidIndex) {
-    channel->static_source_view_relation = static_cast<std::uint8_t>(
-        exact_compiled_source_view_relation(
-            *plan, channel->source_view_id, channel->source_id));
-  }
-}
-
-inline void compile_source_product_channel_programs(ExactVariantBuildState *plan) {
-  auto &program = plan->compiled_math;
-  for (auto &channel : program.source_product_channels) {
-    compile_source_product_channel_fields(plan, &channel);
-  }
-}
-
 inline semantic::Index push_source_product_program(
     CompiledMathProgram *program,
     CompiledMathSourceProductProgram source_program) {
@@ -135,26 +118,8 @@ inline semantic::Index push_source_product_program(
 inline semantic::Index compile_source_product_base_program(
     ExactVariantBuildState *plan,
     const semantic::Index source_id,
-    const semantic::Index source_view_id);
-
-inline semantic::Index compile_source_product_exact_gate_program(
-    ExactVariantBuildState *plan,
-    const semantic::Index source_id,
     const semantic::Index source_view_id,
-    const semantic::Index child_program_id) {
-  CompiledMathSourceProductProgram source_program;
-  source_program.kind = CompiledMathSourceProductProgramKind::ExactGate;
-  source_program.source_id = source_id;
-  source_program.child_program_id = child_program_id;
-  if (source_id != semantic::kInvalidIndex) {
-    source_program.static_source_view_relation = static_cast<std::uint8_t>(
-        exact_compiled_source_view_relation(
-            *plan,
-            source_view_id == semantic::kInvalidIndex ? 0 : source_view_id,
-            source_id));
-  }
-  return push_source_product_program(&plan->compiled_math, source_program);
-}
+    const bool cdf_strict = false);
 
 inline semantic::Index compile_source_product_leaf_program(
     ExactVariantBuildState *plan,
@@ -200,7 +165,8 @@ inline semantic::Index compile_source_product_onset_program(
 inline semantic::Index compile_source_product_pool_program(
     ExactVariantBuildState *plan,
     const ExactSourceKernel &kernel,
-    const semantic::Index source_view_id) {
+    const semantic::Index source_view_id,
+    const bool cdf_strict) {
   auto &program = plan->compiled_math;
   CompiledMathSourceProductProgram source_program;
   source_program.kind = CompiledMathSourceProductProgramKind::PoolKOfN;
@@ -216,7 +182,7 @@ inline semantic::Index compile_source_product_pool_program(
             static_cast<std::size_t>(i)];
     member_programs.push_back(
         compile_source_product_base_program(
-            plan, member_source, source_view_id));
+            plan, member_source, source_view_id, cdf_strict));
   }
   const auto member_offset = static_cast<semantic::Index>(
       program.source_program_members.size());
@@ -233,10 +199,14 @@ inline semantic::Index compile_source_product_pool_program(
 inline semantic::Index compile_source_product_kernel_program(
     ExactVariantBuildState *plan,
     const semantic::Index source_id,
-    const semantic::Index source_view_id) {
+    const semantic::Index source_view_id,
+    bool cdf_strict = false) {
+  cdf_strict = cdf_strict && source_view_id > 0 && source_id >= 0 &&
+      static_cast<std::size_t>(source_id) < plan->source_kernels.size() &&
+      plan->source_kernels[source_id].kind == CompiledSourceChannelKernelKind::PoolKOfN;
   const ExactSourceProgramCompileKey key{
       source_id,
-      source_view_id == semantic::kInvalidIndex ? 0 : source_view_id};
+      source_view_id == semantic::kInvalidIndex ? 0 : source_view_id, cdf_strict};
   const auto existing = plan->source_kernel_program_index.find(key);
   if (existing != plan->source_kernel_program_index.end()) {
     return existing->second;
@@ -262,7 +232,7 @@ inline semantic::Index compile_source_product_kernel_program(
       break;
     case CompiledSourceChannelKernelKind::PoolKOfN:
       program_id = compile_source_product_pool_program(
-          plan, kernel, key.source_view_id);
+          plan, kernel, key.source_view_id, cdf_strict);
       break;
     case CompiledSourceChannelKernelKind::Invalid:
       break;
@@ -281,82 +251,39 @@ inline semantic::Index compile_source_product_kernel_program(
 inline semantic::Index compile_source_product_base_program(
     ExactVariantBuildState *plan,
     const semantic::Index source_id,
-    const semantic::Index source_view_id) {
+    const semantic::Index source_view_id,
+    const bool cdf_strict) {
   const ExactSourceProgramCompileKey key{
       source_id,
-      source_view_id == semantic::kInvalidIndex ? 0 : source_view_id};
+      source_view_id == semantic::kInvalidIndex ? 0 : source_view_id, cdf_strict};
   const auto existing = plan->source_base_program_index.find(key);
   if (existing != plan->source_base_program_index.end()) {
     return existing->second;
   }
-  const auto kernel_program_id = compile_source_product_kernel_program(
-      plan, source_id, key.source_view_id);
-  semantic::Index program_id = kernel_program_id;
-  if (source_id == semantic::kInvalidIndex) {
-    plan->source_base_program_index.emplace(key, program_id);
-    return program_id;
+  for (const auto &binding : plan->compiled_math.source_time_bindings[key.source_view_id]) {
+    if (binding.first == source_id) {
+      CompiledMathSourceProductProgram fixed;
+      fixed.kind = CompiledMathSourceProductProgramKind::FixedTime;
+      fixed.source_id = source_id;
+      fixed.fixed_time_id = binding.second;
+      fixed.cdf_strict = cdf_strict;
+      const auto id = push_source_product_program(&plan->compiled_math, fixed);
+      plan->source_base_program_index.emplace(key, id);
+      return id;
+    }
   }
-  program_id = compile_source_product_exact_gate_program(
-      plan,
-      source_id,
-      key.source_view_id,
-      kernel_program_id);
-  plan->source_base_program_index.emplace(key, program_id);
-  return program_id;
+  const auto id = compile_source_product_kernel_program(plan, source_id, key.source_view_id, cdf_strict);
+  plan->source_base_program_index.emplace(key, id);
+  return id;
 }
 
 inline semantic::Index compile_source_product_channel_program(
-    ExactVariantBuildState *plan,
-    CompiledMathSourceProductChannel *channel) {
-  if (channel->source_product_program_id != semantic::kInvalidIndex) {
-    return channel->source_product_program_id;
+    ExactVariantBuildState *plan, CompiledMathSourceProductChannel *channel) {
+  if (channel->source_product_program_id == semantic::kInvalidIndex) {
+    channel->source_product_program_id = compile_source_product_kernel_program(
+        plan, channel->source_id, channel->source_view_id, channel->cdf_strict);
   }
-  const ExactConditionedSourceProgramCompileKey key{
-      channel->source_id,
-      channel->source_view_id == semantic::kInvalidIndex
-          ? 0
-          : channel->source_view_id,
-      channel->time_id,
-      channel->time_cap_id};
-  const auto existing = plan->source_conditioned_program_index.find(key);
-  if (existing != plan->source_conditioned_program_index.end()) {
-    channel->source_product_program_id = existing->second;
-    return channel->source_product_program_id;
-  }
-  const auto child_program_id =
-      compile_source_product_kernel_program(
-          plan,
-          key.source_id,
-          key.source_view_id);
-  CompiledMathSourceProductProgram source_program;
-  source_program.kind = CompiledMathSourceProductProgramKind::Conditioned;
-  source_program.source_id = key.source_id;
-  source_program.child_program_id = child_program_id;
-  source_program.static_source_view_relation =
-      channel->static_source_view_relation;
-  channel->source_product_program_id =
-      push_source_product_program(&plan->compiled_math, source_program);
-  plan->source_conditioned_program_index.emplace(
-      key, channel->source_product_program_id);
   return channel->source_product_program_id;
-}
-
-inline int source_product_forced_value(
-    const CompiledMathSourceProductChannel &channel,
-    const std::uint8_t value_mask) noexcept {
-  const auto relation =
-      static_cast<ExactRelation>(channel.static_source_view_relation);
-  if (relation == ExactRelation::Unknown ||
-      (relation == ExactRelation::At && value_mask == 1U)) {
-    return -1;
-  }
-  if (relation == ExactRelation::Before || relation == ExactRelation::At) {
-    return value_mask == 2U ? 1 : 0;
-  }
-  if (relation == ExactRelation::After) {
-    return value_mask == 4U ? 1 : 0;
-  }
-  return -1;
 }
 
 inline CompiledMathSourceProductOps compile_source_product_ops_for_factor_span(
@@ -377,18 +304,6 @@ inline CompiledMathSourceProductOps compile_source_product_ops_for_factor_span(
         program->source_product_channels[channel_pos];
     const auto value_mask =
         compiled_math_source_factor_channel_mask(factor.kind);
-    const int forced_value =
-        value_mask == 0U ? 0 : source_product_forced_value(channel, value_mask);
-    if (forced_value == 0) {
-      program->source_product_ops.resize(
-          static_cast<std::size_t>(offset));
-      program->source_product_ops.push_back(
-          CompiledMathSourceProductOp{});
-      return CompiledMathSourceProductOps{offset, 1, false};
-    }
-    if (forced_value == 1) {
-      continue;
-    }
     const auto program_id =
         compile_source_product_channel_program(
             plan,
@@ -440,7 +355,6 @@ inline void compile_source_product_execution_programs(
   auto &program = plan->compiled_math;
   plan->source_kernel_program_index.clear();
   plan->source_base_program_index.clear();
-  plan->source_conditioned_program_index.clear();
   program.source_product_ops.clear();
   program.source_programs.clear();
   program.source_program_members.clear();
@@ -449,11 +363,9 @@ inline void compile_source_product_execution_programs(
   }
   for (auto &kernel : program.integral_kernels) {
     compile_source_product_execution_ops(plan, &kernel.execution);
-    compile_source_product_execution_ops(plan, &kernel.initial_execution);
   }
   for (auto &root : program.roots) {
     compile_source_product_execution_ops(plan, &root.execution);
-    compile_source_product_execution_ops(plan, &root.initial_execution);
   }
 }
 
@@ -466,9 +378,9 @@ inline semantic::Index compile_source_node_program(
       node.source_view_id == semantic::kInvalidIndex ? 0 : node.source_view_id;
   channel.time_id = node.time_id;
   channel.time_cap_id = node.aux_id;
+  channel.cdf_strict = node.aux2_id == 1;
   channel.required_channels =
       compiled_math_source_factor_channel_mask(node.kind);
-  compile_source_product_channel_fields(plan, &channel);
   return compile_source_product_channel_program(plan, &channel);
 }
 
@@ -479,51 +391,6 @@ inline void compile_source_node_programs(ExactVariantBuildState *plan) {
       continue;
     }
     node.source_program_id = compile_source_node_program(plan, node);
-  }
-}
-
-inline void finalize_source_program_initial_resolutions(
-    CompiledMathProgram *program) {
-  for (std::size_t i = 0; i < program->source_programs.size(); ++i) {
-    auto &source_program = program->source_programs[i];
-    const auto program_id = static_cast<semantic::Index>(i);
-    source_program.initial_without_pdf_program_id = program_id;
-    source_program.initial_with_pdf_program_id = program_id;
-    if (source_program.kind ==
-        CompiledMathSourceProductProgramKind::ConstantZero) {
-      source_program.initial_without_pdf_program_id = semantic::kInvalidIndex;
-      source_program.initial_with_pdf_program_id = semantic::kInvalidIndex;
-      continue;
-    }
-    const bool wrapper =
-        source_program.kind ==
-            CompiledMathSourceProductProgramKind::ExactGate ||
-        source_program.kind ==
-            CompiledMathSourceProductProgramKind::Conditioned;
-    if (!wrapper) {
-      continue;
-    }
-    const auto relation = static_cast<ExactRelation>(
-        source_program.static_source_view_relation);
-    const auto &child = program->source_programs[
-        static_cast<std::size_t>(source_program.child_program_id)];
-    if (relation == ExactRelation::Unknown) {
-      source_program.initial_with_pdf_program_id =
-          child.initial_with_pdf_program_id;
-      source_program.initial_without_pdf_program_id =
-          child.initial_without_pdf_program_id;
-    } else if (relation == ExactRelation::Before) {
-      source_program.initial_with_pdf_program_id =
-          kInitialCertainSourceProgramId;
-      source_program.initial_without_pdf_program_id =
-          kInitialCertainSourceProgramId;
-    } else if (relation == ExactRelation::At) {
-      source_program.initial_without_pdf_program_id =
-          kInitialCertainSourceProgramId;
-    } else {
-      source_program.initial_with_pdf_program_id = semantic::kInvalidIndex;
-      source_program.initial_without_pdf_program_id = semantic::kInvalidIndex;
-    }
   }
 }
 
@@ -548,108 +415,58 @@ inline void visit_source_product_execution_ops(
 }
 
 inline void compile_source_program_cache_slots(CompiledMathProgram *program) {
-  const auto program_count = program->source_programs.size();
-  program->source_program_cache_slots.assign(
-      program_count, semantic::kInvalidIndex);
-  std::vector<std::uint8_t> reused(program_count, 0U);
-  std::vector<std::size_t> schedule_count(program_count, 0U);
-  std::vector<std::size_t> op_count(program_count, 0U);
-  std::vector<std::uint8_t> op_fill_mask(program_count, 0U);
+  // Cache a distribution query, not just a distribution. The same kernel can
+  // be evaluated at several observed or latent times in one frame.
+  std::map<std::array<semantic::Index, 3>, semantic::Index> queries;
+  const auto query = [&](semantic::Index source, semantic::Index time, semantic::Index cap) {
+    return queries.emplace(std::array<semantic::Index, 3>{source, time, cap},
+        static_cast<semantic::Index>(queries.size())).first->second;
+  };
   for (auto &node : program->nodes) {
-    node.cache_source_program = false;
+    if (compiled_math_is_source_value_node(node.kind))
+      node.source_cache_slot = query(node.source_program_id, node.time_id, node.aux_id);
   }
   for (auto &op : program->source_product_ops) {
-    op.cache_result = false;
+    if (op.value_channel_mask) op.cache_slot = query(op.source_product_program_id, op.time_id, op.time_cap_id);
   }
-  for (const auto &root : program->roots) {
-    if (root.execution.kind != CompiledMathExecutionKind::Schedule) {
-      continue;
-    }
-    std::fill(schedule_count.begin(), schedule_count.end(), 0U);
-    for (semantic::Index i = 0; i < root.schedule.size; ++i) {
-      const auto node_id = program->root_schedule_nodes[
-          static_cast<std::size_t>(root.schedule.offset + i)];
-      const auto &node = program->nodes[static_cast<std::size_t>(node_id)];
-      if (compiled_math_is_source_value_node(node.kind) &&
-          node.source_program_id != semantic::kInvalidIndex) {
-        const auto source_program =
-            static_cast<std::size_t>(node.source_program_id);
-        if (++schedule_count[source_program] > 1U) {
-          reused[source_program] = 1U;
+  std::vector<std::size_t> counts(queries.size());
+  std::vector<std::uint8_t> masks(queries.size()), reused(queries.size());
+  const auto mark = [&](const CompiledMathExecutionPlan &execution) {
+    std::fill(counts.begin(), counts.end(), 0U);
+    std::fill(masks.begin(), masks.end(), 0U);
+    visit_source_product_execution_ops(*program, execution, [&](const CompiledMathSourceProductOps ops) {
+      for (semantic::Index i = 0; i < ops.size; ++i) {
+        const auto &op = program->source_product_ops[ops.offset + i];
+        if (op.cache_slot < 0) continue;
+        ++counts[op.cache_slot];
+        masks[op.cache_slot] |= op.value_channel_mask;
+      }
+    });
+    visit_source_product_execution_ops(*program, execution, [&](const CompiledMathSourceProductOps ops) {
+      for (semantic::Index i = 0; i < ops.size; ++i) {
+        auto &op = program->source_product_ops[ops.offset + i];
+        if (op.cache_slot >= 0 && counts[op.cache_slot] > 1U) {
+          reused[op.cache_slot] = 1U;
+          op.fill_channel_mask |= masks[op.cache_slot];
         }
       }
-    }
-    for (semantic::Index i = 0; i < root.schedule.size; ++i) {
-      const auto node_id = program->root_schedule_nodes[
-          static_cast<std::size_t>(root.schedule.offset + i)];
-      auto &node = program->nodes[static_cast<std::size_t>(node_id)];
-      if (!compiled_math_is_source_value_node(node.kind) ||
-          node.source_program_id == semantic::kInvalidIndex) {
-        continue;
-      }
-      const auto source_program =
-          static_cast<std::size_t>(node.source_program_id);
-      if (schedule_count[source_program] > 1U) {
-        node.cache_source_program = true;
-        reused[source_program] = 1U;
-      }
-    }
-  }
-  const auto mark_execution = [&](const CompiledMathExecutionPlan &execution) {
-    std::fill(op_count.begin(), op_count.end(), 0U);
-    std::fill(op_fill_mask.begin(), op_fill_mask.end(), 0U);
-    visit_source_product_execution_ops(
-        *program,
-        execution,
-        [&](const CompiledMathSourceProductOps ops) {
-          for (semantic::Index i = 0; i < ops.size; ++i) {
-            const auto &op = program->source_product_ops[
-                static_cast<std::size_t>(ops.offset + i)];
-            if (op.value_channel_mask != 0U &&
-                op.source_product_program_id != semantic::kInvalidIndex) {
-              const auto program_id = static_cast<std::size_t>(
-                  op.source_product_program_id);
-              ++op_count[program_id];
-              op_fill_mask[program_id] |= op.value_channel_mask;
-            }
-          }
-        });
-    visit_source_product_execution_ops(
-        *program,
-        execution,
-        [&](const CompiledMathSourceProductOps ops) {
-          for (semantic::Index i = 0; i < ops.size; ++i) {
-            auto &op = program->source_product_ops[
-                static_cast<std::size_t>(ops.offset + i)];
-            if (op.value_channel_mask == 0U ||
-                op.source_product_program_id == semantic::kInvalidIndex) {
-              continue;
-            }
-            const auto program_id = static_cast<std::size_t>(
-                op.source_product_program_id);
-            if (op_count[program_id] > 1U) {
-              op.cache_result = true;
-              op.fill_channel_mask = op_fill_mask[program_id];
-              reused[program_id] = 1U;
-            }
-          }
-        });
+    });
   };
-  for (const auto &kernel : program->integral_kernels) {
-    mark_execution(kernel.execution);
-    mark_execution(kernel.initial_execution);
-  }
+  for (const auto &kernel : program->integral_kernels) mark(kernel.execution);
   for (const auto &root : program->roots) {
-    mark_execution(root.execution);
-    mark_execution(root.initial_execution);
-  }
-  semantic::Index next_slot = 0;
-  for (std::size_t i = 0; i < program_count; ++i) {
-    if (reused[i] != 0U) {
-      program->source_program_cache_slots[i] = next_slot++;
+    mark(root.execution);
+    if (root.execution.kind != CompiledMathExecutionKind::Schedule) continue;
+    std::fill(counts.begin(), counts.end(), 0U);
+    for (semantic::Index i = 0; i < root.schedule.size; ++i) {
+      const auto &node = program->nodes[program->root_schedule_nodes[root.schedule.offset + i]];
+      if (node.source_cache_slot >= 0 && ++counts[node.source_cache_slot] > 1U) reused[node.source_cache_slot] = 1U;
     }
   }
-  program->source_program_cache_count = next_slot;
+  std::vector<semantic::Index> slots(queries.size(), semantic::kInvalidIndex);
+  program->source_program_cache_count = 0;
+  for (std::size_t i = 0; i < slots.size(); ++i) if (reused[i]) slots[i] = program->source_program_cache_count++;
+  for (auto &node : program->nodes) if (node.source_cache_slot >= 0) node.source_cache_slot = slots[node.source_cache_slot];
+  for (auto &op : program->source_product_ops) if (op.cache_slot >= 0) op.cache_slot = slots[op.cache_slot];
 }
 
 inline void validate_compiled_source_program_references(
@@ -684,7 +501,7 @@ inline void validate_compiled_source_program_references(
 
 inline void finalize_compiled_math_time_slots(CompiledMathProgram *program) {
   semantic::Index count =
-      static_cast<semantic::Index>(CompiledMathTimeSlot::Zero) + 1U;
+      static_cast<semantic::Index>(CompiledMathTimeSlot::Infinity) + 1U;
   const auto include = [&](const semantic::Index time_id) {
     if (time_id != semantic::kInvalidIndex && time_id >= count) {
       count = time_id + 1U;
@@ -692,7 +509,7 @@ inline void finalize_compiled_math_time_slots(CompiledMathProgram *program) {
   };
   for (const auto &node : program->nodes) {
     include(node.time_id);
-    if (compiled_math_is_source_value_node(node.kind) ||
+    if (compiled_math_is_source_value_node(node.kind) || compiled_math_is_integral_node(node.kind) ||
         node.kind == CompiledMathNodeKind::TimeGate ||
         node.kind == CompiledMathNodeKind::StrictTimeGate) {
       include(node.aux_id);
@@ -708,34 +525,9 @@ inline void finalize_compiled_math_time_slots(CompiledMathProgram *program) {
     include(op.time_id);
     include(op.time_cap_id);
   }
+  for (const auto &source : program->source_programs) include(source.fixed_time_id);
   program->time_slot_count = count;
 }
 
-inline void compile_source_view_relation_tables(ExactVariantBuildState *plan) {
-  const auto source_count = static_cast<std::size_t>(plan->source_count);
-  plan->compiled_source_view_source_count = plan->source_count;
-  plan->compiled_source_view_relations.assign(
-      plan->compiled_source_views.size() * source_count,
-      static_cast<std::uint8_t>(ExactRelation::Unknown));
-  if (source_count == 0U) {
-    return;
-  }
-  for (std::size_t view_pos = 0;
-       view_pos < plan->compiled_source_views.size();
-       ++view_pos) {
-    const auto &view = plan->compiled_source_views[view_pos];
-    const auto view_offset = view_pos * source_count;
-    for (std::size_t i = 0; i < view.source_ids.size(); ++i) {
-      const auto source_id = view.source_ids[i];
-      if (source_id == semantic::kInvalidIndex ||
-          static_cast<std::size_t>(source_id) >= source_count) {
-        continue;
-      }
-      plan->compiled_source_view_relations[
-          view_offset + static_cast<std::size_t>(source_id)] =
-          static_cast<std::uint8_t>(view.relations[i]);
-    }
-  }
-}
 } // namespace detail
 } // namespace accumulatr::eval

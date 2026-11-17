@@ -121,6 +121,29 @@ inline void compile_source_kernels(ExactVariantBuildState *plan) {
         program.pool_member_offsets[pos];
     kernel.pool_k = program.pool_k[pos];
   }
+  plan->source_kernel_independent.assign(plan->source_count, 2U);
+  const auto independent = [&](auto &&self, semantic::Index source) -> bool {
+    auto &cached = plan->source_kernel_independent[source];
+    if (cached != 2U) return cached != 0U;
+    const auto &kernel = plan->source_kernels[source];
+    bool result = true;
+    if (kernel.kind == CompiledSourceChannelKernelKind::LeafOnsetConvolution) {
+      result = self(self, kernel.onset_source_id);
+    } else if (kernel.kind == CompiledSourceChannelKernelKind::PoolKOfN) {
+      std::vector<semantic::Index> support;
+      for (semantic::Index i = 0; i < kernel.pool_member_count; ++i) {
+        const auto member = program.pool_member_source_ids[kernel.pool_member_offset + i];
+        const auto &next = member < program.layout.n_leaves ? plan->leaf_supports[member]
+            : plan->pool_supports[member - program.layout.n_leaves];
+        result = self(self, member) && !supports_overlap(support, next) && result;
+        support.insert(support.end(), next.begin(), next.end());
+        std::sort(support.begin(), support.end());
+      }
+    }
+    cached = result;
+    return result;
+  };
+  for (semantic::Index source = 0; source < plan->source_count; ++source) independent(independent, source);
 }
 
 inline void compile_exact_expr_kernels(ExactVariantBuildState *plan) {

@@ -6,252 +6,10 @@
 #include "exact_types.hpp"
 #include "exact_region.hpp"
 #include "exact_compiled_math_lowering.hpp"
+#include "exact_source_factors.hpp"
 
 namespace accumulatr::eval {
 namespace detail {
-
-inline void exact_order_region_reduce_bounds(
-    const ExactOrderRegionTimeClosure &closure,
-    std::vector<semantic::Index> *times,
-    const bool keep_latest) {
-  std::vector<semantic::Index> reduced;
-  for (const auto time_id : *times) {
-    bool dominated = false;
-    for (const auto other_time_id : *times) {
-      if (time_id == other_time_id) {
-        continue;
-      }
-      if (keep_latest) {
-        if (exact_order_region_canonical_relation(
-                closure, time_id, other_time_id) != 0U) {
-          dominated = true;
-          break;
-        }
-      } else {
-        if (exact_order_region_canonical_relation(
-                closure, other_time_id, time_id) != 0U) {
-          dominated = true;
-          break;
-        }
-      }
-    }
-    if (!dominated &&
-        std::find(reduced.begin(), reduced.end(), time_id) == reduced.end()) {
-      reduced.push_back(time_id);
-    }
-  }
-  *times = std::move(reduced);
-}
-
-inline void exact_order_region_reduce_bounds(
-    const ExactRegionCell &term,
-    std::vector<semantic::Index> *times,
-    const bool keep_latest) {
-  exact_order_region_reduce_bounds(
-      exact_order_region_build_time_closure(term), times, keep_latest);
-}
-
-inline semantic::Index exact_order_region_source_interval_node(
-    ExactVariantBuildState *plan,
-    const semantic::Index source_id,
-    const semantic::Index lower_time_id,
-    const semantic::Index upper_time_id,
-    const semantic::Index source_view_id) {
-  const auto upper_cdf =
-      compiled_math_source_node(
-          &plan->compiled_math,
-          CompiledMathNodeKind::SourceCdf,
-          source_id,
-          upper_time_id,
-          source_view_id);
-  const auto lower_cdf =
-      compiled_math_source_node(
-          &plan->compiled_math,
-          CompiledMathNodeKind::SourceCdf,
-          source_id,
-          lower_time_id,
-          source_view_id);
-  const auto interval =
-      compiled_math_algebra_node(
-          &plan->compiled_math,
-          CompiledMathNodeKind::CleanSignedSum,
-          std::vector<semantic::Index>{
-              upper_cdf,
-              compiled_math_unary_node(
-                  &plan->compiled_math,
-                  CompiledMathNodeKind::Negate,
-                  lower_cdf)},
-          CompiledMathValueKind::Scalar);
-  return compiled_math_time_gate_node(
-      &plan->compiled_math,
-      interval,
-      upper_time_id,
-      lower_time_id,
-      CompiledMathValueKind::Scalar);
-}
-
-inline semantic::Index exact_order_region_source_cdf_min_node(
-    ExactVariantBuildState *plan,
-    const semantic::Index source_id,
-    const std::vector<semantic::Index> &upper_time_ids,
-    const semantic::Index source_view_id) {
-  if (upper_time_ids.empty()) {
-    return compiled_math_constant(&plan->compiled_math, 1.0);
-  }
-  if (upper_time_ids.size() == 1U) {
-    return compiled_math_source_node(
-        &plan->compiled_math,
-        CompiledMathNodeKind::SourceCdf,
-        source_id,
-        upper_time_ids.front(),
-        source_view_id);
-  }
-  std::vector<semantic::Index> candidates;
-  candidates.reserve(upper_time_ids.size());
-  for (std::size_t i = 0; i < upper_time_ids.size(); ++i) {
-    auto node =
-        compiled_math_source_node(
-            &plan->compiled_math,
-            CompiledMathNodeKind::SourceCdf,
-            source_id,
-            upper_time_ids[i],
-            source_view_id);
-    for (std::size_t j = 0; j < upper_time_ids.size(); ++j) {
-      if (i == j) {
-        continue;
-      }
-      node =
-          (j < i ? compiled_math_strict_time_gate_node
-                 : compiled_math_time_gate_node)(
-              &plan->compiled_math,
-              node,
-              upper_time_ids[j],
-              upper_time_ids[i],
-              CompiledMathValueKind::Scalar);
-    }
-    candidates.push_back(node);
-  }
-  return compiled_math_algebra_node(
-      &plan->compiled_math,
-      CompiledMathNodeKind::Sum,
-      std::move(candidates),
-      CompiledMathValueKind::Scalar);
-}
-
-inline semantic::Index exact_order_region_source_survival_max_node(
-    ExactVariantBuildState *plan,
-    const semantic::Index source_id,
-    const std::vector<semantic::Index> &lower_time_ids,
-    const semantic::Index source_view_id) {
-  if (lower_time_ids.empty()) {
-    return compiled_math_constant(&plan->compiled_math, 1.0);
-  }
-  if (lower_time_ids.size() == 1U) {
-    return compiled_math_source_node(
-        &plan->compiled_math,
-        CompiledMathNodeKind::SourceSurvival,
-        source_id,
-        lower_time_ids.front(),
-        source_view_id);
-  }
-  std::vector<semantic::Index> candidates;
-  candidates.reserve(lower_time_ids.size());
-  for (std::size_t i = 0; i < lower_time_ids.size(); ++i) {
-    auto node =
-        compiled_math_source_node(
-            &plan->compiled_math,
-            CompiledMathNodeKind::SourceSurvival,
-            source_id,
-            lower_time_ids[i],
-            source_view_id);
-    for (std::size_t j = 0; j < lower_time_ids.size(); ++j) {
-      if (i == j) {
-        continue;
-      }
-      node =
-          (j < i ? compiled_math_strict_time_gate_node
-                 : compiled_math_time_gate_node)(
-              &plan->compiled_math,
-              node,
-              lower_time_ids[i],
-              lower_time_ids[j],
-              CompiledMathValueKind::Scalar);
-    }
-    candidates.push_back(node);
-  }
-  return compiled_math_algebra_node(
-      &plan->compiled_math,
-      CompiledMathNodeKind::Sum,
-      std::move(candidates),
-      CompiledMathValueKind::Scalar);
-}
-
-inline semantic::Index exact_order_region_source_interval_partition_node(
-    ExactVariantBuildState *plan,
-    const semantic::Index source_id,
-    const std::vector<semantic::Index> &lower_time_ids,
-    const std::vector<semantic::Index> &upper_time_ids,
-    const semantic::Index source_view_id) {
-  if (lower_time_ids.empty()) {
-    return exact_order_region_source_cdf_min_node(
-        plan, source_id, upper_time_ids, source_view_id);
-  }
-  if (upper_time_ids.empty()) {
-    return exact_order_region_source_survival_max_node(
-        plan, source_id, lower_time_ids, source_view_id);
-  }
-
-  std::vector<semantic::Index> candidates;
-  candidates.reserve(lower_time_ids.size() * upper_time_ids.size());
-  for (std::size_t lower_idx = 0; lower_idx < lower_time_ids.size();
-       ++lower_idx) {
-    const auto lower_time_id = lower_time_ids[lower_idx];
-    for (std::size_t upper_idx = 0; upper_idx < upper_time_ids.size();
-         ++upper_idx) {
-      const auto upper_time_id = upper_time_ids[upper_idx];
-      auto node =
-          exact_order_region_source_interval_node(
-              plan,
-              source_id,
-              lower_time_id,
-              upper_time_id,
-              source_view_id);
-      for (std::size_t other = 0; other < lower_time_ids.size(); ++other) {
-        if (other == lower_idx) {
-          continue;
-        }
-        node =
-            (other < lower_idx ? compiled_math_strict_time_gate_node
-                               : compiled_math_time_gate_node)(
-                &plan->compiled_math,
-                node,
-                lower_time_id,
-                lower_time_ids[other],
-                CompiledMathValueKind::Scalar);
-      }
-      for (std::size_t other = 0; other < upper_time_ids.size(); ++other) {
-        if (other == upper_idx) {
-          continue;
-        }
-        node =
-            (other < upper_idx ? compiled_math_strict_time_gate_node
-                               : compiled_math_time_gate_node)(
-                &plan->compiled_math,
-                node,
-                upper_time_ids[other],
-                upper_time_id,
-                CompiledMathValueKind::Scalar);
-      }
-      candidates.push_back(node);
-    }
-  }
-  return compiled_math_algebra_node(
-      &plan->compiled_math,
-      CompiledMathNodeKind::Sum,
-      std::move(candidates),
-      CompiledMathValueKind::Scalar);
-}
-
 
 inline semantic::Index exact_order_region_expr_interval_node(
     ExactVariantBuildState *plan,
@@ -960,14 +718,13 @@ exact_order_region_projection_candidates(
             return;
           }
         }
-        if (binder.kind == ExactOrderRegionDensityBinderKind::Expr) {
-          for (const auto &atom : term.atoms) {
-            if (atom.lhs.kind == ExactRegionVarKind::SourceTime &&
-                supports_overlap(support, source_support(atom.lhs.id))) {
-              return;
-            }
-          }
+        for (const auto &atom : term.atoms) {
+          if (atom.lhs.kind == ExactRegionVarKind::SourceTime &&
+              (binder.kind != ExactOrderRegionDensityBinderKind::Source || atom.lhs.id != binder.subject_id) &&
+              supports_overlap(support, source_support(atom.lhs.id))) return;
         }
+        if (binder.kind == ExactOrderRegionDensityBinderKind::Source &&
+            !plan.source_kernel_independent[binder.subject_id]) return;
         out.push_back(
             ExactOrderRegionProjectionCandidate{
                 binder, std::move(bounds)});
@@ -1470,15 +1227,10 @@ inline bool exact_projection_emit_terminal_node(
     const std::vector<ExactProjectionFactor> &projected_factors,
     semantic::Index *out_node_id,
     ExactRegionCell *out_residual,
-    std::vector<semantic::Index> *out_factor_latent_time_ids) {
+    std::vector<semantic::Index> *out_external_time_ids) {
   if (term.impossible || term.sign == 0.0) {
     return false;
   }
-  struct SourceBounds {
-    semantic::Index exact_time_id{semantic::kInvalidIndex};
-    std::vector<semantic::Index> lower_time_ids;
-    std::vector<semantic::Index> upper_time_ids;
-  };
   struct ExprBounds {
     semantic::Index density_time_id{semantic::kInvalidIndex};
     std::vector<semantic::Index> lower_time_ids;
@@ -1492,57 +1244,23 @@ inline bool exact_projection_emit_terminal_node(
     if (out_residual != nullptr) {
       *out_residual = std::move(residual);
     }
-    if (out_factor_latent_time_ids != nullptr) {
-      out_factor_latent_time_ids->clear();
+    if (out_external_time_ids != nullptr) {
+      out_external_time_ids->clear();
     }
     return true;
   }
   std::vector<semantic::Index> factors;
-  std::vector<semantic::Index> factor_latent_time_ids;
+  std::vector<semantic::Index> external_time_ids;
   factors.reserve(projected_factors.size());
   for (const auto &factor : projected_factors) {
     factors.push_back(
         exact_projection_factor_node(plan, factor, source_view_id));
     exact_projection_append_factor_latent_times(
-        &factor_latent_time_ids, factor);
+        &external_time_ids, factor);
   }
-  std::vector<SourceBounds> bounds(static_cast<std::size_t>(plan->source_count));
   std::vector<ExprBounds> expr_bounds(plan->expr_kernels.size());
-  for (const auto &exact : exact_region_exact_source_atoms(residual)) {
-    if (exact.source_id == semantic::kInvalidIndex ||
-        static_cast<std::size_t>(exact.source_id) >= bounds.size()) {
-      return false;
-    }
-    auto &source = bounds[static_cast<std::size_t>(exact.source_id)];
-    if (source.exact_time_id != semantic::kInvalidIndex &&
-        source.exact_time_id != exact.time_id) {
-      return false;
-    }
-    source.exact_time_id = exact.time_id;
-  }
-  for (const auto &bound : exact_region_lower_source_atoms(residual)) {
-    if (bound.source_id == semantic::kInvalidIndex ||
-        static_cast<std::size_t>(bound.source_id) >= bounds.size()) {
-      return false;
-    }
-    auto &source = bounds[static_cast<std::size_t>(bound.source_id)];
-    if (source.exact_time_id != semantic::kInvalidIndex) {
-      continue;
-    }
-    source.lower_time_ids.push_back(bound.time_id);
-  }
-  for (const auto &bound : exact_region_upper_source_atoms(residual)) {
-    if (bound.source_id == semantic::kInvalidIndex ||
-        static_cast<std::size_t>(bound.source_id) >= bounds.size()) {
-      return false;
-    }
-    auto &source = bounds[static_cast<std::size_t>(bound.source_id)];
-    if (source.exact_time_id != semantic::kInvalidIndex) {
-      continue;
-    }
-    source.upper_time_ids.push_back(bound.time_id);
-  }
   for (const auto &factor : exact_region_expr_atoms(residual)) {
+    exact_order_region_append_latent_time_id(&external_time_ids, factor.time_id);
     if (factor.expr_id == semantic::kInvalidIndex ||
         static_cast<std::size_t>(factor.expr_id) >= expr_bounds.size()) {
       return false;
@@ -1562,75 +1280,26 @@ inline bool exact_projection_emit_terminal_node(
       expr.lower_time_ids.push_back(factor.time_id);
     }
   }
-  for (const auto &equality : residual.equalities) {
-    if (equality.lhs_time_id != equality.rhs_time_id) {
-      return false;
-    }
-  }
   const auto closure = exact_order_region_build_time_closure(residual);
-  for (semantic::Index source_id = 0;
-       source_id < static_cast<semantic::Index>(bounds.size());
-       ++source_id) {
-    auto &source = bounds[static_cast<std::size_t>(source_id)];
-    exact_order_region_reduce_bounds(closure, &source.lower_time_ids, true);
-    exact_order_region_reduce_bounds(closure, &source.upper_time_ids, false);
-    if (source.exact_time_id != semantic::kInvalidIndex) {
-      factors.push_back(
-          compiled_math_source_node(
-              &plan->compiled_math,
-              CompiledMathNodeKind::SourcePdf,
-              source_id,
-              source.exact_time_id,
-              source_view_id));
-      continue;
-    }
-    const auto has_lower = !source.lower_time_ids.empty();
-    const auto has_upper = !source.upper_time_ids.empty();
-    if (has_lower && has_upper) {
-      factors.push_back(
-          exact_order_region_source_interval_partition_node(
-              plan,
-              source_id,
-              source.lower_time_ids,
-              source.upper_time_ids,
-              source_view_id));
-      continue;
-    }
-    if (!has_lower && source.upper_time_ids.size() > 1U) {
-      factors.push_back(
-          exact_order_region_source_cdf_min_node(
-              plan,
-              source_id,
-              source.upper_time_ids,
-              source_view_id));
-      continue;
-    }
-    if (!has_upper && source.lower_time_ids.size() > 1U) {
-      factors.push_back(
-          exact_order_region_source_survival_max_node(
-              plan,
-              source_id,
-              source.lower_time_ids,
-              source_view_id));
-      continue;
-    }
-    if (has_lower) {
-      factors.push_back(
-          compiled_math_source_node(
-              &plan->compiled_math,
-              CompiledMathNodeKind::SourceSurvival,
-              source_id,
-              source.lower_time_ids.front(),
-              source_view_id));
-    } else if (has_upper) {
-      factors.push_back(
-          compiled_math_source_node(
-              &plan->compiled_math,
-              CompiledMathNodeKind::SourceCdf,
-              source_id,
-              source.upper_time_ids.front(),
-              source_view_id));
-    }
+  ExactOrderRegionBuilder source_builder;
+  for (const auto time : external_time_ids) exact_order_region_reserve_time(&source_builder, time);
+  // Source-only times belong to the source factor compiler. Integrating them
+  // within each release region preserves its bounds and conditional independence.
+  std::vector<semantic::Index> source_times;
+  const auto source_time = [&](const ExactRegionVar &var) {
+    if (var.kind == ExactRegionVarKind::Time &&
+        std::find(external_time_ids.begin(), external_time_ids.end(), var.id) == external_time_ids.end())
+      exact_order_region_append_latent_time_id(&source_times, var.id);
+  };
+  for (const auto &atom : residual.atoms) {
+    source_time(atom.lhs);
+    source_time(atom.rhs);
+  }
+  if (!residual.equalities.empty() || std::any_of(residual.atoms.begin(), residual.atoms.end(),
+          [](const ExactRegionAtom &atom) {
+            return atom.lhs.kind == ExactRegionVarKind::SourceTime || atom.kind == ExactRegionAtomKind::TimeOrder;
+          })) {
+    factors.push_back(ExactSourceFactorCompiler(plan, source_builder).compile(residual, source_times));
   }
   for (semantic::Index expr_id = 0;
        expr_id < static_cast<semantic::Index>(expr_bounds.size());
@@ -1666,16 +1335,6 @@ inline bool exact_projection_emit_terminal_node(
                 CompiledMathNodeKind::Product,
                 std::move(factors),
                 CompiledMathValueKind::Scalar);
-  for (const auto &order : exact_region_time_order_atoms(residual)) {
-    node =
-        (order.strict ? compiled_math_strict_time_gate_node
-                      : compiled_math_time_gate_node)(
-            &plan->compiled_math,
-            node,
-            order.after_time_id,
-            order.before_time_id,
-            CompiledMathValueKind::Scalar);
-  }
   if (residual.sign < 0.0) {
     node =
         compiled_math_unary_node(
@@ -1686,10 +1345,16 @@ inline bool exact_projection_emit_terminal_node(
   }
   *out_node_id = node;
   if (out_residual != nullptr) {
+    residual.atoms.erase(std::remove_if(residual.atoms.begin(), residual.atoms.end(), [&](const ExactRegionAtom &atom) {
+      return atom.lhs.kind == ExactRegionVarKind::SourceTime ||
+          (atom.kind == ExactRegionAtomKind::TimeOrder &&
+           (std::find(source_times.begin(), source_times.end(), atom.lhs.id) != source_times.end() ||
+            std::find(source_times.begin(), source_times.end(), atom.rhs.id) != source_times.end()));
+    }), residual.atoms.end());
     *out_residual = std::move(residual);
   }
-  if (out_factor_latent_time_ids != nullptr) {
-    *out_factor_latent_time_ids = std::move(factor_latent_time_ids);
+  if (out_external_time_ids != nullptr) {
+    *out_external_time_ids = std::move(external_time_ids);
   }
   return true;
 }
@@ -1773,7 +1438,7 @@ inline bool exact_projection_emit_plan_root(
   }
   semantic::Index node{semantic::kInvalidIndex};
   ExactRegionCell residual;
-  std::vector<semantic::Index> factor_latent_time_ids;
+  std::vector<semantic::Index> external_time_ids;
   if (!exact_projection_emit_terminal_node(
           plan,
           term,
@@ -1781,37 +1446,8 @@ inline bool exact_projection_emit_plan_root(
           inherited_factors,
           &node,
           &residual,
-          &factor_latent_time_ids)) {
+          &external_time_ids)) {
     return false;
-  }
-  std::vector<semantic::Index> latent_time_ids;
-  const auto append_latent_time = [&](const semantic::Index time_id) {
-    if (exact_region_time_is_latent_variable(time_id) &&
-        std::find(
-            latent_time_ids.begin(),
-            latent_time_ids.end(),
-            time_id) == latent_time_ids.end()) {
-      latent_time_ids.push_back(time_id);
-    }
-  };
-  for (const auto time_id : factor_latent_time_ids) {
-    append_latent_time(time_id);
-  }
-  for (const auto &exact : exact_region_exact_source_atoms(residual)) {
-    append_latent_time(exact.time_id);
-  }
-  for (const auto &bound : exact_region_lower_source_atoms(residual)) {
-    append_latent_time(bound.time_id);
-  }
-  for (const auto &bound : exact_region_upper_source_atoms(residual)) {
-    append_latent_time(bound.time_id);
-  }
-  for (const auto &factor : exact_region_expr_atoms(residual)) {
-    append_latent_time(factor.time_id);
-  }
-  for (const auto &order : exact_region_time_order_atoms(residual)) {
-    append_latent_time(order.before_time_id);
-    append_latent_time(order.after_time_id);
   }
   // Bind each latent upper limit outside the integral that uses it. Factor
   // projection can change insertion order, which is not a nesting order.
@@ -1827,7 +1463,7 @@ inline bool exact_projection_emit_plan_root(
     }
     integration_order.push_back(time_id);
   };
-  for (const auto time_id : latent_time_ids) {
+  for (const auto time_id : external_time_ids) {
     order_integral(order_integral, time_id);
   }
   for (auto it = integration_order.rbegin();
@@ -1840,7 +1476,7 @@ inline bool exact_projection_emit_plan_root(
     node =
         compiled_math_integral_node(
             &plan->compiled_math,
-            CompiledMathNodeKind::IntegralZeroToCurrentRaw,
+            CompiledMathNodeKind::Integral,
             integrand_root,
             upper_time_id,
             0,

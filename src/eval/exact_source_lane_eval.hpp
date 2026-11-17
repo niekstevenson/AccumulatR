@@ -18,19 +18,11 @@ namespace detail {
 struct SourceLaneScratch {
   void ensure_items(const std::size_t count) {
     lanes.resize(count);
-    lanes_b.resize(count);
-    lanes_c.resize(count);
     positions.resize(count);
-    positions_b.resize(count);
-    positions_c.resize(count);
     times.resize(count);
-    times_b.resize(count);
-    times_c.resize(count);
     parent_times.resize(count);
     weights.resize(count);
-    lower_bounds.resize(count);
-    upper_bounds.resize(count);
-    exact_flags.resize(count);
+    terminal.resize(count);
   }
 
   void ensure_pool(const std::size_t count,
@@ -42,26 +34,16 @@ struct SourceLaneScratch {
   }
 
   std::vector<semantic::Index> lanes;
-  std::vector<semantic::Index> lanes_b;
-  std::vector<semantic::Index> lanes_c;
   std::vector<std::size_t> positions;
-  std::vector<std::size_t> positions_b;
-  std::vector<std::size_t> positions_c;
   std::vector<double> times;
-  std::vector<double> times_b;
-  std::vector<double> times_c;
   std::vector<double> parent_times;
   std::vector<double> weights;
-  std::vector<double> lower_bounds;
-  std::vector<double> upper_bounds;
-  std::vector<std::uint8_t> exact_flags;
+  std::vector<std::uint8_t> terminal;
   std::vector<double> cdf_totals;
   PreparedSourceLeafBatch leaf_batch;
   SourceLaneFill out;
-  SourceLaneFill unconditioned;
-  SourceLaneFill lower;
-  SourceLaneFill upper;
   SourceLaneFill shifted;
+  std::vector<double> support_times;
   std::vector<double> pool_mass;
   std::vector<double> pool_density;
 };
@@ -199,198 +181,30 @@ inline SourceLaneFill &evaluate_source_program_lanes(
     SourceLaneWorkspace *source_workspace,
     const std::size_t depth);
 
-inline SourceLaneFill &evaluate_conditioned_source_program_lanes(
-    const CompiledMathProgram &program,
-    const CompiledMathSourceProductProgram &source_program,
-    CompiledLaneWorkspace *workspace,
-    const CompiledLaneFrame &frame,
-    const semantic::Index *lanes,
-    const double *times,
-    const std::size_t count,
-    const std::uint8_t fill_mask,
-    SourceLaneWorkspace *source_workspace,
+inline double source_program_support(
+    const CompiledMathProgram &program, const semantic::Index id,
+    CompiledLaneWorkspace *workspace, const CompiledLaneFrame &frame,
+    const std::size_t lane, SourceLaneWorkspace *source_workspace,
     const std::size_t depth) {
-  auto &scratch = source_workspace->layer(depth);
-  scratch.out.assign(count, fill_mask);
-  scratch.ensure_items(count);
-  std::size_t unresolved = 0U;
-  bool any_finite_upper = false;
-  for (std::size_t i = 0; i < count; ++i) {
-    const auto lane = static_cast<std::size_t>(
-        compiled_frame_lane(lanes, i));
-    const auto source_lane = workspace->source_lane(frame, lane);
-    const double exact = workspace->source_state().sequence_exact_time(
-        source_lane, source_program.source_id);
-    const double upper = workspace->source_state().sequence_upper_bound(
-        source_lane, source_program.source_id);
-    const double lower = std::isfinite(exact) || std::isfinite(upper)
-                             ? 0.0
-                             : workspace->source_state().sequence_lower_bound(
-                                   source_lane);
-    scratch.lower_bounds[i] = lower;
-    scratch.upper_bounds[i] = upper;
-    if (std::isfinite(upper) && !(upper > lower)) {
-      continue;
-    }
-    if (std::isfinite(exact)) {
-      const bool valid =
-          (!(lower > 0.0) || exact > lower) &&
-          (!std::isfinite(upper) || exact < upper) &&
-          times[i] >= exact;
-      if (valid) {
-        source_lane_store_fill(
-            &scratch.out,
-            i,
-            exact_source_certain_fill(fill_mask));
-      }
-      continue;
-    }
-    scratch.lanes[unresolved] = compiled_frame_lane(lanes, i);
-    scratch.positions[unresolved] = i;
-    scratch.times[unresolved] = times[i];
-    any_finite_upper = any_finite_upper || std::isfinite(upper);
-    ++unresolved;
+  const auto &source = program.source_programs[id];
+  if (source.kind == CompiledMathSourceProductProgramKind::FixedTime) return frame.time(source.fixed_time_id, lane);
+  if (source.leaf_index != semantic::kInvalidIndex) {
+    const auto leaf = workspace->source_state().leaf_batch(source.leaf_index);
+    const auto row = leaf.physical_row(workspace->source_lane(frame, lane));
+    return leaf.t0(row) + (source.kind == CompiledMathSourceProductProgramKind::LeafAbsolute
+        ? leaf.onset(row) : leaf.onset(row) + source.leaf_onset_lag +
+          source_program_support(program, source.onset_source_program_id,
+              workspace, frame, lane, source_workspace, depth + 1U));
   }
-  if (unresolved == 0U) {
-    return scratch.out;
+  auto &supports = source_workspace->layer(depth).support_times;
+  supports.resize(source.member_programs.size);
+  for (semantic::Index i = 0; i < source.member_programs.size; ++i) {
+    supports[i] = source_program_support(program,
+        program.source_program_members[source.member_programs.offset + i], workspace, frame, lane, source_workspace, depth + 1U);
   }
-
-  const std::uint8_t unconditioned_mask =
-      fill_mask |
-      (any_finite_upper && (fill_mask & kLeafChannelSurvival) != 0U
-           ? kLeafChannelCdf
-           : 0U);
-  const auto &unconditioned = evaluate_source_program_lanes(
-      program,
-      source_program.child_program_id,
-      workspace,
-      frame,
-      scratch.lanes.data(),
-      scratch.times.data(),
-      unresolved,
-      unconditioned_mask,
-      source_workspace,
-      depth + 1U);
-  scratch.unconditioned.resize(unresolved, unconditioned_mask);
-  if ((unconditioned_mask & kLeafChannelPdf) != 0U) {
-    scratch.unconditioned.pdf = unconditioned.pdf;
-  }
-  if ((unconditioned_mask & kLeafChannelCdf) != 0U) {
-    scratch.unconditioned.cdf = unconditioned.cdf;
-  }
-  if ((unconditioned_mask & kLeafChannelSurvival) != 0U) {
-    scratch.unconditioned.survival = unconditioned.survival;
-  }
-
-  std::size_t lower_count = 0U;
-  for (std::size_t j = 0; j < unresolved; ++j) {
-    const auto position = scratch.positions[j];
-    if (scratch.lower_bounds[position] > 0.0) {
-      scratch.lanes_b[lower_count] = compiled_frame_lane(lanes, position);
-      scratch.positions_b[lower_count] = j;
-      scratch.times_b[lower_count] = scratch.lower_bounds[position];
-      ++lower_count;
-    }
-  }
-  scratch.lower.resize(unresolved, kLeafChannelCdf | kLeafChannelSurvival);
-  if (lower_count > 0U) {
-    const auto &lower = evaluate_source_program_lanes(
-        program,
-        source_program.child_program_id,
-        workspace,
-        frame,
-        scratch.lanes_b.data(),
-        scratch.times_b.data(),
-        lower_count,
-        kLeafChannelCdf | kLeafChannelSurvival,
-        source_workspace,
-        depth + 1U);
-    for (std::size_t k = 0; k < lower_count; ++k) {
-      const auto j = scratch.positions_b[k];
-      scratch.lower.cdf[j] = lower.cdf[k];
-      scratch.lower.survival[j] = lower.survival[k];
-    }
-  }
-
-  std::size_t upper_count = 0U;
-  for (std::size_t j = 0; j < unresolved; ++j) {
-    const auto position = scratch.positions[j];
-    if (std::isfinite(scratch.upper_bounds[position])) {
-      scratch.lanes_c[upper_count] = compiled_frame_lane(lanes, position);
-      scratch.positions_c[upper_count] = j;
-      scratch.times_c[upper_count] = scratch.upper_bounds[position];
-      ++upper_count;
-    }
-  }
-  scratch.upper.resize(unresolved, kLeafChannelCdf);
-  if (upper_count > 0U) {
-    const auto &upper = evaluate_source_program_lanes(
-        program,
-        source_program.child_program_id,
-        workspace,
-        frame,
-        scratch.lanes_c.data(),
-        scratch.times_c.data(),
-        upper_count,
-        kLeafChannelCdf,
-        source_workspace,
-        depth + 1U);
-    for (std::size_t k = 0; k < upper_count; ++k) {
-      scratch.upper.cdf[scratch.positions_c[k]] = upper.cdf[k];
-    }
-  }
-
-  for (std::size_t j = 0; j < unresolved; ++j) {
-    const auto position = scratch.positions[j];
-    const double lower_bound = scratch.lower_bounds[position];
-    const double upper_bound = scratch.upper_bounds[position];
-    ExactSourceFill raw;
-    if ((unconditioned_mask & kLeafChannelPdf) != 0U) {
-      raw.pdf = scratch.unconditioned.pdf[j];
-    }
-    if ((unconditioned_mask & kLeafChannelCdf) != 0U) {
-      raw.cdf = scratch.unconditioned.cdf[j];
-    }
-    if ((unconditioned_mask & kLeafChannelSurvival) != 0U) {
-      raw.survival = scratch.unconditioned.survival[j];
-    }
-    if (!(lower_bound > 0.0) && !std::isfinite(upper_bound)) {
-      source_lane_store_fill(&scratch.out, position, raw);
-      continue;
-    }
-    ExactSourceFill lower;
-    if (lower_bound > 0.0) {
-      lower.cdf = scratch.lower.cdf[j];
-      lower.survival = scratch.lower.survival[j];
-    }
-    if (!std::isfinite(upper_bound)) {
-      source_lane_store_fill(
-          &scratch.out,
-          position,
-          exact_source_conditionalize(
-              raw, lower, fill_mask));
-      continue;
-    }
-    ExactSourceFill upper;
-    upper.cdf = scratch.upper.cdf[j];
-    if (!std::isfinite(upper.cdf - lower.cdf) ||
-        !(upper.cdf - lower.cdf > 0.0)) {
-      continue;
-    }
-    if (times[position] >= upper_bound) {
-      source_lane_store_fill(
-          &scratch.out,
-          position,
-          exact_source_certain_fill(fill_mask));
-    } else if (times[position] > lower_bound) {
-      source_lane_store_fill(
-          &scratch.out,
-          position,
-          exact_source_conditionalize_between(
-              raw, lower, upper, fill_mask));
-    }
-  }
-  return scratch.out;
+  if (supports.empty()) return std::numeric_limits<double>::infinity();
+  std::nth_element(supports.begin(), supports.begin() + source.pool_k - 1, supports.end());
+  return supports[source.pool_k - 1];
 }
 
 inline SourceLaneFill &evaluate_onset_source_program_lanes(
@@ -406,6 +220,17 @@ inline SourceLaneFill &evaluate_onset_source_program_lanes(
     const std::size_t depth) {
   auto &scratch = source_workspace->layer(depth);
   scratch.out.assign(count, fill_mask);
+  const auto &onset_program = program.source_programs[source_program.onset_source_program_id];
+  if (onset_program.kind == CompiledMathSourceProductProgramKind::FixedTime) {
+    source_lane_leaf_program(source_program, workspace, frame, lanes, count,
+        [&](const std::size_t i, const ExactLaneLeafBatchView &leaf, const int row) {
+          const double onset = frame.time(onset_program.fixed_time_id, compiled_frame_lane(lanes, i));
+          return std::isfinite(onset)
+              ? times[i] - onset - source_program.leaf_onset_lag - leaf.onset(row) - leaf.t0(row)
+              : -std::numeric_limits<double>::infinity();
+        }, &scratch.leaf_batch, &scratch.out);
+    return scratch.out;
+  }
   const bool need_pdf = (fill_mask & kLeafChannelPdf) != 0U;
   const bool need_cdf =
       (fill_mask & (kLeafChannelCdf | kLeafChannelSurvival)) != 0U;
@@ -431,8 +256,13 @@ inline SourceLaneFill &evaluate_onset_source_program_lanes(
     std::size_t child_count = 0U;
     bool has_terminal = false;
     for (std::size_t i = parent_begin; i < parent_end; ++i) {
-      const double upper = times[i] - source_program.leaf_onset_lag;
-      if (!(upper > 0.0)) {
+      const auto lane = static_cast<std::size_t>(compiled_frame_lane(lanes, i));
+      const auto source_lane = workspace->source_lane(frame, lane);
+      const auto leaf = workspace->source_state().leaf_batch(source_program.leaf_index);
+      const auto row = leaf.physical_row(source_lane);
+      const double upper = times[i] - source_program.leaf_onset_lag - leaf.onset(row) - leaf.t0(row);
+      const double lower = source_program_support(program, source_program.onset_source_program_id, workspace, frame, lane, source_workspace, depth + 1U);
+      if (!(upper > lower)) {
         continue;
       }
       if (need_cdf) {
@@ -446,37 +276,18 @@ inline SourceLaneFill &evaluate_onset_source_program_lanes(
         scratch.times[child_count] = upper;
         scratch.parent_times[child_count] = upper;
         scratch.weights[child_count] = 1.0;
-        scratch.exact_flags[child_count++] = 2U;
-        continue;
-      }
-      const auto lane = static_cast<std::size_t>(
-          compiled_frame_lane(lanes, i));
-      const auto source_lane = workspace->source_lane(frame, lane);
-      const auto &onset_program =
-          program.source_programs[
-              static_cast<std::size_t>(
-                  source_program.onset_source_program_id)];
-      const double exact = workspace->source_state().sequence_exact_time(
-          source_lane, onset_program.source_id);
-      if (std::isfinite(exact)) {
-        scratch.lanes[child_count] = compiled_frame_lane(lanes, i);
-        scratch.positions[child_count] = i;
-        scratch.times[child_count] = exact;
-        scratch.parent_times[child_count] = times[i];
-        scratch.weights[child_count] = 1.0;
-        scratch.exact_flags[child_count] = 1U;
-        ++child_count;
+        scratch.terminal[child_count++] = 1U;
         continue;
       }
       const auto nodes = quadrature::map_rule_to_finite_interval<
-          quadrature::kDefaultFiniteOrder>(0.0, upper);
+          quadrature::kDefaultFiniteOrder>(lower, upper);
       for (std::size_t q = 0; q < quadrature::kDefaultFiniteOrder; ++q) {
         scratch.lanes[child_count] = compiled_frame_lane(lanes, i);
         scratch.positions[child_count] = i;
         scratch.times[child_count] = nodes.nodes[q];
         scratch.parent_times[child_count] = times[i];
         scratch.weights[child_count] = nodes.weights[q];
-        scratch.exact_flags[child_count] = 0U;
+        scratch.terminal[child_count] = 0U;
         ++child_count;
       }
     }
@@ -505,21 +316,19 @@ inline SourceLaneFill &evaluate_onset_source_program_lanes(
         [&](const std::size_t child,
             const ExactLaneLeafBatchView &leaf,
             const int row) {
-          if (scratch.exact_flags[child] == 2U) return std::numeric_limits<double>::infinity();
+          if (scratch.terminal[child]) return std::numeric_limits<double>::infinity();
           return scratch.parent_times[child] - scratch.times[child] -
-                 source_program.leaf_onset_lag -
+                 source_program.leaf_onset_lag - leaf.onset(row) -
                  leaf.t0(row);
         },
         &scratch.leaf_batch,
         &scratch.shifted);
     for (std::size_t child = 0; child < child_count; ++child) {
-      if (scratch.exact_flags[child] == 2U) {
+      if (scratch.terminal[child]) {
         scratch.cdf_totals[scratch.positions[child]] = onset.cdf[child] * scratch.shifted.cdf[child];
         continue;
       }
-      const double onset_density = scratch.exact_flags[child] != 0U
-                                       ? 1.0
-                                       : onset.pdf[child];
+      const double onset_density = onset.pdf[child];
       if (!(onset_density > 0.0)) {
         continue;
       }
@@ -652,128 +461,22 @@ inline SourceLaneFill &evaluate_source_program_lanes(
     scratch.out.assign(count, fill_mask);
     return scratch.out;
   }
-  semantic::Index active_program_id = source_program_id;
-  if (!frame.has_sequence_history) {
-    const auto &initial = program.source_programs[
-        static_cast<std::size_t>(source_program_id)];
-    active_program_id = (fill_mask & kLeafChannelPdf) != 0U
-                            ? initial.initial_with_pdf_program_id
-                            : initial.initial_without_pdf_program_id;
-    if (active_program_id == semantic::kInvalidIndex) {
-      scratch.out.assign(count, fill_mask);
-      return scratch.out;
-    }
-    if (active_program_id == kInitialCertainSourceProgramId) {
-      if ((fill_mask & kLeafChannelPdf) != 0U) {
-        std::fill(scratch.out.pdf.begin(), scratch.out.pdf.end(), 0.0);
-      }
-      if ((fill_mask & kLeafChannelCdf) != 0U) {
-        std::fill(scratch.out.cdf.begin(), scratch.out.cdf.end(), 1.0);
-      }
-      if ((fill_mask & kLeafChannelSurvival) != 0U) {
-        std::fill(
-            scratch.out.survival.begin(), scratch.out.survival.end(), 0.0);
-      }
-      return scratch.out;
-    }
-    const auto &active = program.source_programs[
-        static_cast<std::size_t>(active_program_id)];
-    if (exact_source_program_relation(active) == ExactRelation::At &&
-        (fill_mask & kLeafChannelPdf) != 0U) {
-      auto &child = evaluate_source_program_lanes(
-          program,
-          active.child_program_id,
-          workspace,
-          frame,
-          lanes,
-          times,
-          count,
-          kLeafChannelPdf,
-          source_workspace,
-          depth + 1U);
-      if (fill_mask == kLeafChannelPdf) {
-        return child;
-      }
-      std::copy_n(child.pdf.begin(), count, scratch.out.pdf.begin());
-      if ((fill_mask & kLeafChannelCdf) != 0U) {
-        std::fill(scratch.out.cdf.begin(), scratch.out.cdf.end(), 1.0);
-      }
-      if ((fill_mask & kLeafChannelSurvival) != 0U) {
-        std::fill(
-            scratch.out.survival.begin(), scratch.out.survival.end(), 0.0);
-      }
-      return scratch.out;
-    }
-  }
-  if (frame.has_sequence_history) {
-    while (true) {
-      const auto &candidate =
-          program.source_programs[
-              static_cast<std::size_t>(active_program_id)];
-      if (candidate.kind !=
-              CompiledMathSourceProductProgramKind::ExactGate &&
-          candidate.kind !=
-              CompiledMathSourceProductProgramKind::Conditioned) {
-        break;
-      }
-      const auto relation =
-          exact_source_program_relation(candidate);
-      const bool mixed_at =
-          relation == ExactRelation::At &&
-          (fill_mask & kLeafChannelPdf) != 0U &&
-          (fill_mask & (kLeafChannelCdf | kLeafChannelSurvival)) != 0U;
-      if (mixed_at) {
-        auto &pdf = evaluate_source_program_lanes(
-            program,
-            active_program_id,
-            workspace,
-            frame,
-            lanes,
-            times,
-            count,
-            kLeafChannelPdf,
-            source_workspace,
-            depth + 1U);
-        std::copy_n(pdf.pdf.begin(), count, scratch.out.pdf.begin());
-        if ((fill_mask & kLeafChannelCdf) != 0U) {
-          std::fill(scratch.out.cdf.begin(), scratch.out.cdf.end(), 1.0);
-        }
-        if ((fill_mask & kLeafChannelSurvival) != 0U) {
-          std::fill(
-              scratch.out.survival.begin(), scratch.out.survival.end(), 0.0);
-        }
-        return scratch.out;
-      }
-      if (exact_source_relation_forces_fill(relation, fill_mask)) {
-        const auto fill = exact_source_forced_fill(relation, fill_mask);
-        for (std::size_t i = 0; i < count; ++i) {
-          source_lane_store_fill(&scratch.out, i, fill);
-        }
-        return scratch.out;
-      }
-      bool all_sequence_bounds_inactive = true;
-      for (std::size_t i = 0; i < count; ++i) {
-        const auto lane = static_cast<std::size_t>(
-            compiled_frame_lane(lanes, i));
-        const auto source_lane = workspace->source_lane(frame, lane);
-        if (!workspace->source_state().sequence_bounds_inactive(
-                source_lane, candidate.source_id)) {
-          all_sequence_bounds_inactive = false;
-          break;
-        }
-      }
-      if (!all_sequence_bounds_inactive) {
-        break;
-      }
-      active_program_id = candidate.child_program_id;
-    }
-  }
   const auto &source_program =
       program.source_programs[
-          static_cast<std::size_t>(active_program_id)];
+          static_cast<std::size_t>(source_program_id)];
   switch (source_program.kind) {
   case CompiledMathSourceProductProgramKind::ConstantZero:
     scratch.out.assign(count, fill_mask);
+    return scratch.out;
+  case CompiledMathSourceProductProgramKind::FixedTime:
+    scratch.out.assign(count, fill_mask);
+    for (std::size_t i = 0; i < count; ++i) {
+      const double fixed = frame.time(source_program.fixed_time_id, compiled_frame_lane(lanes, i));
+      if (std::isfinite(fixed) &&
+          (source_program.cdf_strict ? times[i] > fixed : times[i] >= fixed)) {
+        source_lane_store_fill(&scratch.out, i, exact_source_certain_fill(fill_mask));
+      }
+    }
     return scratch.out;
   case CompiledMathSourceProductProgramKind::LeafAbsolute:
     source_lane_leaf_program(
@@ -790,70 +493,6 @@ inline SourceLaneFill &evaluate_source_program_lanes(
         &scratch.leaf_batch,
         &scratch.out);
     return scratch.out;
-  case CompiledMathSourceProductProgramKind::ExactGate: {
-    scratch.out.assign(count, fill_mask);
-    scratch.ensure_items(count);
-    std::size_t unresolved = 0U;
-    for (std::size_t i = 0; i < count; ++i) {
-      const auto lane = static_cast<std::size_t>(
-          compiled_frame_lane(lanes, i));
-      const auto source_lane = workspace->source_lane(frame, lane);
-      const double exact = workspace->source_state().sequence_exact_time(
-          source_lane, source_program.source_id);
-      if (std::isfinite(exact)) {
-        if (times[i] >= exact) {
-          source_lane_store_fill(
-              &scratch.out,
-              i,
-              exact_source_certain_fill(fill_mask));
-        }
-      } else {
-        scratch.lanes[unresolved] = compiled_frame_lane(lanes, i);
-        scratch.positions[unresolved] = i;
-        scratch.times[unresolved] = times[i];
-        ++unresolved;
-      }
-    }
-    if (unresolved > 0U) {
-      const auto &child = evaluate_source_program_lanes(
-          program,
-          source_program.child_program_id,
-          workspace,
-          frame,
-          scratch.lanes.data(),
-          scratch.times.data(),
-          unresolved,
-          fill_mask,
-          source_workspace,
-          depth + 1U);
-      for (std::size_t j = 0; j < unresolved; ++j) {
-        ExactSourceFill fill;
-        if ((fill_mask & kLeafChannelPdf) != 0U) {
-          fill.pdf = child.pdf[j];
-        }
-        if ((fill_mask & kLeafChannelCdf) != 0U) {
-          fill.cdf = child.cdf[j];
-        }
-        if ((fill_mask & kLeafChannelSurvival) != 0U) {
-          fill.survival = child.survival[j];
-        }
-        source_lane_store_fill(&scratch.out, scratch.positions[j], fill);
-      }
-    }
-    return scratch.out;
-  }
-  case CompiledMathSourceProductProgramKind::Conditioned:
-    return evaluate_conditioned_source_program_lanes(
-        program,
-        source_program,
-        workspace,
-        frame,
-        lanes,
-        times,
-        count,
-        fill_mask,
-        source_workspace,
-        depth);
   case CompiledMathSourceProductProgramKind::OnsetConvolution:
     return evaluate_onset_source_program_lanes(
         program,
@@ -917,7 +556,7 @@ inline SourceLaneFill &evaluate_source_program_cached_lanes(
     const double *times,
     const std::size_t count,
     const std::uint8_t fill_mask,
-    const bool cache_result,
+    const semantic::Index cache_slot,
     SourceLaneWorkspace *source_workspace,
     SourceLaneFill *out) {
   if (source_program_id == semantic::kInvalidIndex) {
@@ -928,11 +567,6 @@ inline SourceLaneFill &evaluate_source_program_cached_lanes(
     out->resize(0U, fill_mask);
     return *out;
   }
-  const auto cache_slot =
-      cache_result
-          ? program.source_program_cache_slots[
-                static_cast<std::size_t>(source_program_id)]
-          : semantic::kInvalidIndex;
   if (cache_slot == semantic::kInvalidIndex) {
     return evaluate_source_program_lanes(
         program,

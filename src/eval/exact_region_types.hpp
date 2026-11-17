@@ -90,7 +90,7 @@ struct ExactOrderRegionExpr {
 
 struct ExactOrderRegionBuilder {
   semantic::Index next_time_id{
-      static_cast<semantic::Index>(CompiledMathTimeSlot::Zero) + 1U};
+      static_cast<semantic::Index>(CompiledMathTimeSlot::Infinity) + 1U};
 };
 
 struct ExactOrderRegionTimeClosure {

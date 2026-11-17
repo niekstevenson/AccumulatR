@@ -1,8 +1,9 @@
 # DAG Evaluator Contract
 
 The likelihood evaluator executes a compiled model. Model structure is resolved
-once during construction and context compilation; evaluation performs numeric
-work over that compiled representation.
+during model and context compilation. Observed label patterns are compiled
+once when their trial schedule is prepared and reused across parameter
+evaluations. Evaluation performs numeric work over these compiled representations.
 
 ## Trusted evaluation boundary
 
@@ -30,7 +31,7 @@ Compilation must decide:
 - component and observation variants;
 - source, pool, trigger, and expression dependencies;
 - condition and time relations;
-- transition and ranked-state schedules;
+- transition and joint-observation schedules;
 - distribution operations and their parameter offsets;
 - quadrature kernels, bounds, and scratch layout;
 - homogeneous trial groups and lane programs.
@@ -38,6 +39,14 @@ Compilation must decide:
 Evaluation reads this information. It must not rediscover it through semantic
 tree walks, maps, dynamic condition records, or try-one-path-then-fallback
 control flow.
+
+Event regions resolve known pool releases before shared ancestors are counted.
+Substitution preserves source bounds through the region algebra. Causal bounds
+count members of kth-completion pools using known time orderings and retain
+whether an endpoint is open or closed.
+Completion times used only by source factors are integrated within their region,
+in an order chosen from the factor dependencies and time constraints. Integration
+support follows the remaining factors through marginalization, sums and products.
 
 ## Generality is encoded in plans
 
@@ -69,7 +78,7 @@ its mathematical work:
 - vector transcendental operations;
 - algebra nodes;
 - quadrature evaluations;
-- transition, inclusion, and ranked-state terms.
+- transition, inclusion, and joint-observation terms.
 
 Performance work requires a matching benchmark and profile. A wall-clock change
 without a profile is not evidence about its cause. The retained tools are:

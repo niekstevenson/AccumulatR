@@ -78,51 +78,6 @@ inline double compiled_lane_source_node_time(
              : std::min(time, frame.time(node.aux_id, lane));
 }
 
-inline bool compiled_lane_outcome_used(
-    const CompiledMathNode &node,
-    const ExactVariantPlan &plan,
-    const CompiledLaneFrame &frame,
-    const std::size_t lane) {
-  if (!frame.has_sequence_history) {
-    return false;
-  }
-  const auto *used = frame.used_outcomes[lane];
-  bool any_used = false;
-  if (used != nullptr) {
-    const auto offset = static_cast<std::size_t>(node.subject_id);
-    const auto size = static_cast<std::size_t>(node.aux_id);
-    for (std::size_t i = 0; i < size; ++i) {
-      const auto outcome = plan.compiled_outcome_gate_indices[offset + i];
-      if ((*used)[static_cast<std::size_t>(outcome)] != 0U) {
-        any_used = true;
-        break;
-      }
-    }
-  }
-  return any_used;
-}
-
-struct CompiledLaneUpperBound {
-  bool found{false};
-  double time{std::numeric_limits<double>::infinity()};
-  double normalizer{0.0};
-};
-
-inline CompiledLaneUpperBound compiled_lane_expr_upper_bound(
-    const CompiledMathNode &node,
-    CompiledLaneExecutor *executor,
-    const CompiledLaneFrame &frame,
-    const std::size_t lane) {
-  ExactTimedExprUpperBound sequence_upper;
-  const auto source_lane = executor->lanes.source_lane(frame, lane);
-  if (executor->lanes.source_state().expr_upper_bound(
-          source_lane, node.subject_id, &sequence_upper)) {
-    return CompiledLaneUpperBound{
-        true, sequence_upper.time, sequence_upper.normalizer};
-  }
-  return {};
-}
-
 inline void evaluate_compiled_lane_root(
     const ExactVariantPlan &plan, semantic::Index root_id,
     CompiledLaneExecutor *executor, CompiledLaneFrame *frame,
@@ -214,7 +169,7 @@ inline void evaluate_source_product_ops_lanes(
         times,
         lane_count,
         op.fill_channel_mask,
-        op.cache_result,
+        op.cache_slot,
         &executor->sources,
         &scratch.source_values);
     if (op_index == 0) {
@@ -357,42 +312,6 @@ inline void evaluate_source_product_terms(
       }
       active_count = next_count;
     }
-    for (semantic::Index factor_index = 0;
-         factor_index < term.expr_upper_factors.size && active_count > 0U;
-         ++factor_index) {
-      const auto &factor = program.expr_upper_factors[
-          static_cast<std::size_t>(term.expr_upper_factors.offset +
-                                   factor_index)];
-      const auto &factor_node =
-          program.nodes[static_cast<std::size_t>(factor.node_id)];
-      std::size_t next_count = 0U;
-      for (std::size_t j = 0; j < active_count; ++j) {
-        const auto lane = static_cast<std::size_t>(scratch.lanes[j]);
-        double product = scratch.products[j];
-        const auto upper = compiled_lane_expr_upper_bound(
-            factor_node, executor, *frame, lane);
-        const bool has_upper = upper.found;
-        const double time = compiled_lane_node_time(
-            factor_node, *frame, lane);
-        if (factor.mode == CompiledMathIntegralExprUpperMode::AfterOne) {
-          if (!has_upper || time < upper.time) {
-            continue;
-          }
-        } else if (has_upper) {
-          if (time >= upper.time) {
-            continue;
-          }
-          product /= upper.normalizer;
-        }
-        if (std::isfinite(product) && product != 0.0) {
-          scratch.products[next_count] = product;
-          scratch.lanes[next_count] = scratch.lanes[j];
-          scratch.positions[next_count] = scratch.positions[j];
-          ++next_count;
-        }
-      }
-      active_count = next_count;
-    }
     if (active_count == 0U) {
       continue;
     }
@@ -421,9 +340,11 @@ inline void evaluate_compiled_lane_integral_node(
   const auto &program = plan.compiled_math;
   const auto &kernel = program.integral_kernels[
       static_cast<std::size_t>(node.integral_kernel_slot)];
+  const double absolute_tolerance = kernel.nonnegative
+      ? std::numeric_limits<double>::min() : kAdaptiveAbsoluteTolerance;
   auto &scratch = executor->scratch(integral_depth * 4U);
   scratch.ensure(kAdaptiveNodeBatchSize);
-  scratch.integral_lower.assign(lane_count, 0.0);
+  scratch.integral_lower.assign(lane_count, -std::numeric_limits<double>::infinity());
   scratch.integral_upper.resize(lane_count);
   const auto cached = [&](std::size_t request, std::size_t pos) {
     if (parent->cache_epoch[pos] != parent->cache_current_epoch) return false;
@@ -434,28 +355,26 @@ inline void evaluate_compiled_lane_integral_node(
             std::numeric_limits<double>::infinity()
         ? executor->terminal_relative_tolerance : kAdaptiveRelativeTolerance;
     return adaptive_integral_converged(estimate.value, estimate.error,
-        kAdaptiveAbsoluteTolerance / scale, relative);
+        absolute_tolerance / scale, relative);
   };
   bool has_infinite_upper = false;
   for (std::size_t request = 0U; request < lane_count; ++request) {
     const auto lane = static_cast<std::size_t>(compiled_frame_lane(lanes, request));
     const auto cache_pos = parent->integral_cache_pos(node.integral_kernel_slot, lane);
+    if (node.aux_id != semantic::kInvalidIndex) scratch.integral_lower[request] = parent->time(node.aux_id, lane);
     scratch.integral_upper[request] =
         cached(request, cache_pos)
-            ? 0.0 : compiled_lane_node_time(node, *parent, lane);
+            ? -std::numeric_limits<double>::infinity() : compiled_lane_node_time(node, *parent, lane);
     has_infinite_upper = has_infinite_upper || scratch.integral_upper[request] ==
         std::numeric_limits<double>::infinity();
   }
   // PDF/CDF factors are exactly zero before their source's support begins.
-  if (!parent->has_sequence_history) {
-    for (const auto leaf : kernel.support_leaves) {
-      const auto input = executor->lanes.source_state().leaf_batch(leaf);
+  {
+    for (const auto source : kernel.support_programs) {
       for (std::size_t i = 0; i < lane_count; ++i) {
         const auto lane = static_cast<std::size_t>(compiled_frame_lane(lanes, i));
-        const auto source = executor->lanes.source_lane(*parent, lane);
-        const auto row = input.physical_row(source);
         scratch.integral_lower[i] = std::max(scratch.integral_lower[i],
-            input.onset(row) + input.t0(row));
+            source_program_support(program, source, &executor->lanes, *parent, lane, &executor->sources, 0U));
       }
     }
   }
@@ -470,7 +389,7 @@ inline void evaluate_compiled_lane_integral_node(
       }
     }
   }
-  const bool measured = has_infinite_upper && !parent->has_sequence_history && kernel.density_measure >= 0;
+  const bool measured = has_infinite_upper && kernel.density_measure >= 0;
   if (measured) {
     // A monotone probability factor that is zero at its maximum makes the
     // entire integral zero, regardless of how narrow the PDF is.
@@ -536,9 +455,7 @@ inline void evaluate_compiled_lane_integral_node(
       }
       return;
     }
-    const auto &execution = child.has_sequence_history
-                                ? kernel.execution
-                                : kernel.initial_execution;
+    const auto &execution = kernel.execution;
     evaluate_compiled_lane_execution(plan, program.roots[kernel.root_id], execution,
         executor, &child, child_count, &child_values, integral_depth + 1U);
 
@@ -551,13 +468,15 @@ inline void evaluate_compiled_lane_integral_node(
       }
     }
   };
-  const bool shared = !parent->has_sequence_history &&
-      !has_infinite_upper &&
+  const bool reverse_cumulative = node.aux_id != semantic::kInvalidIndex &&
+      std::binary_search(kernel.cumulative_times.begin(), kernel.cumulative_times.end(), node.time_id) &&
+      !std::binary_search(kernel.cumulative_times.begin(), kernel.cumulative_times.end(), node.aux_id);
+  const bool shared = !has_infinite_upper &&
           lane_count >= kCumulativeMinimumRequests &&
           !kernel.cumulative_leaves.empty()
       ? prepare_cumulative_lanes(plan, kernel, executor->lanes.source_state(),
           *parent, lanes, lane_count, scratch.integral_lower.data(),
-          scratch.integral_upper.data(), &scratch.cumulative)
+          scratch.integral_upper.data(), reverse_cumulative, &scratch.cumulative)
       : false;
   const double *scales = absolute_scales;
   if (shared && absolute_scales != nullptr) {
@@ -602,31 +521,28 @@ inline void evaluate_compiled_lane_integral_node(
     };
     adaptive_integrate_lane_batch<21, 2>(lane_count, scratch.integral_lower.data(),
         scratch.integral_upper.data(), evaluate, &scratch.adaptive, out,
-        kAdaptiveAbsoluteTolerance, executor->terminal_relative_tolerance, scales, nullptr, refine);
+        absolute_tolerance, executor->terminal_relative_tolerance, scales, nullptr, refine);
   } else {
     adaptive_integrate_lane_batch(lane_count, scratch.integral_lower.data(),
         scratch.integral_upper.data(), evaluate, &scratch.adaptive, out,
-        kAdaptiveAbsoluteTolerance, kAdaptiveRelativeTolerance, scales,
+        absolute_tolerance, kAdaptiveRelativeTolerance, scales,
         shared ? scratch.cumulative.tolerance_divisors.data() : nullptr);
   }
   if (shared) {
-    finish_cumulative_lanes(lane_count, scratch.integral_upper.data(), evaluate, &scratch.adaptive,
-        &scratch.cumulative, out, absolute_scales);
+    finish_cumulative_lanes(lane_count, evaluate, &scratch.adaptive,
+        &scratch.cumulative, out, absolute_scales, absolute_tolerance);
   }
   for (std::size_t request = 0; request < lane_count; ++request) {
     const auto lane = static_cast<std::size_t>(
         compiled_frame_lane(lanes, request));
     const auto cache_pos = parent->integral_cache_pos(node.integral_kernel_slot, lane);
-    if (scratch.integral_upper[request] == 0.0 && cached(request, cache_pos)) {
+    if (scratch.integral_upper[request] == -std::numeric_limits<double>::infinity() && cached(request, cache_pos)) {
       (*out)[request] = parent->cache_estimates[cache_pos].value;
-      continue;
-    }
-    if (!(compiled_lane_node_time(node, *parent, lane) > 0.0)) {
       continue;
     }
     double value = (*out)[request];
     // A raw integral may still be multiplied by a large external density.
-    value = node.kind == CompiledMathNodeKind::IntegralZeroToCurrent
+    value = node.kind == CompiledMathNodeKind::ProbabilityIntegral
                 ? clamp_probability(value)
                 : (std::isfinite(value) ? value : 0.0);
     (*out)[request] = value;
@@ -681,7 +597,7 @@ inline void evaluate_compiled_lane_schedule(
           scratch.times.data(),
           lane_count,
           fill_mask,
-          node.cache_source_program,
+          node.source_cache_slot,
           &executor->sources,
           &scratch.source_values);
       const double *values = source_lane_fill_values(
@@ -704,36 +620,8 @@ inline void evaluate_compiled_lane_schedule(
       }
       break;
     }
-    case CompiledMathNodeKind::OutcomeSelect: {
-      // Branch roots have their own schedules; evaluate only selected lanes.
-      for (std::size_t branch = 0; branch < 2U; ++branch) {
-        std::size_t count = 0;
-        for (std::size_t lane = 0; lane < lane_count; ++lane) {
-          if (compiled_lane_outcome_used(node, plan, *frame, lane) == (branch == 1U)) {
-            scratch.positions[count++] = lane;
-          }
-        }
-        if (count == 0U) continue;
-        const auto &branch_node = program.nodes[
-            program.child_nodes[node.children.offset + branch]];
-        if (branch_node.kind == CompiledMathNodeKind::Constant) {
-          for (std::size_t i = 0; i < count; ++i) {
-            node_out[scratch.positions[i]] = branch_node.constant;
-          }
-          continue;
-        }
-        auto &child = executor->lanes.integral_frame(integral_depth, count);
-        child.copy_lanes_from(*frame, scratch.positions.data(), count);
-        evaluate_compiled_lane_root(plan, node.branch_roots[branch], executor,
-            &child, count, &scratch.values, integral_depth + 1U);
-        for (std::size_t i = 0; i < count; ++i) {
-          node_out[scratch.positions[i]] = scratch.values[i];
-        }
-      }
-      break;
-    }
-    case CompiledMathNodeKind::IntegralZeroToCurrent:
-    case CompiledMathNodeKind::IntegralZeroToCurrentRaw:
+    case CompiledMathNodeKind::ProbabilityIntegral:
+    case CompiledMathNodeKind::Integral:
       evaluate_compiled_lane_integral_node(
           plan,
           node,
@@ -745,34 +633,6 @@ inline void evaluate_compiled_lane_schedule(
           integral_depth);
       std::copy_n(scratch.values.data(), lane_count, node_out);
       break;
-    case CompiledMathNodeKind::ExprUpperBoundDensity:
-    case CompiledMathNodeKind::ExprUpperBoundCdf: {
-      const auto child_id = program.child_nodes[
-          static_cast<std::size_t>(node.children.offset)];
-      const double *child = frame->values_for(child_id);
-      for (std::size_t i = 0; i < lane_count; ++i) {
-        const double raw = child[i];
-        const auto upper = compiled_lane_expr_upper_bound(
-            node, executor, *frame, i);
-        if (!upper.found) {
-          node_out[i] = raw;
-          continue;
-        }
-        const double time = compiled_lane_node_time(node, *frame, i);
-        if (node.kind == CompiledMathNodeKind::ExprUpperBoundCdf) {
-          node_out[i] =
-              time >= upper.time
-                  ? 1.0
-                  : clamp_probability(raw / upper.normalizer);
-        } else {
-          node_out[i] =
-              time >= upper.time
-                  ? 0.0
-                  : safe_density(raw / upper.normalizer);
-        }
-      }
-      break;
-    }
     case CompiledMathNodeKind::Product:
       std::fill_n(node_out, lane_count, 1.0);
       for (semantic::Index child_index = 0;
@@ -885,7 +745,7 @@ inline void evaluate_compiled_lane_root(
   }
   const auto &root = plan.compiled_math.roots[root_id];
   evaluate_compiled_lane_execution(plan, root,
-      frame->has_sequence_history ? root.execution : root.initial_execution,
+      root.execution,
       executor, frame, lane_count, out, integral_depth);
 }
 

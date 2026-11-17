@@ -19,8 +19,8 @@ inline bool compiled_math_is_source_value_node(
 
 inline bool compiled_math_is_integral_node(
     const CompiledMathNodeKind kind) noexcept {
-  return kind == CompiledMathNodeKind::IntegralZeroToCurrent ||
-         kind == CompiledMathNodeKind::IntegralZeroToCurrentRaw;
+  return kind == CompiledMathNodeKind::ProbabilityIntegral ||
+         kind == CompiledMathNodeKind::Integral;
 }
 
 inline semantic::Index compiled_math_integral_root_id(
@@ -40,7 +40,6 @@ struct CompiledMathSourceProductTermBuild {
   std::vector<semantic::Index> source_value_nodes;
   std::vector<semantic::Index> time_gate_nodes;
   std::vector<semantic::Index> integral_factor_nodes;
-  std::vector<CompiledMathExprUpperFactor> expr_upper_factors;
   double sign{1.0};
 };
 
@@ -48,7 +47,6 @@ inline bool compiled_math_expand_source_product_terms(
     const CompiledMathProgram &program,
     const semantic::Index node_id,
     const double sign,
-    const bool initial_state,
     std::vector<CompiledMathSourceProductTermBuild> *terms,
     bool *clean_signed) {
   if (node_id == semantic::kInvalidIndex) {
@@ -57,69 +55,23 @@ inline bool compiled_math_expand_source_product_terms(
   const auto &node = program.nodes[static_cast<std::size_t>(node_id)];
   if (compiled_math_is_source_value_node(node.kind)) {
     terms->push_back(
-        CompiledMathSourceProductTermBuild{{node_id}, {}, {}, {}, sign});
+        CompiledMathSourceProductTermBuild{{node_id}, {}, {}, sign});
     return true;
   }
   if (node.kind == CompiledMathNodeKind::Constant) {
     const double term_sign = sign * node.constant;
     if (term_sign != 0.0) {
       terms->push_back(
-          CompiledMathSourceProductTermBuild{{}, {}, {}, {}, term_sign});
+          CompiledMathSourceProductTermBuild{{}, {}, {}, term_sign});
     }
     return true;
-  }
-  if (node.kind == CompiledMathNodeKind::OutcomeSelect) {
-    if (!initial_state) return false;
-    return compiled_math_expand_source_product_terms(
-        program, program.child_nodes[node.children.offset], sign,
-        true, terms, clean_signed);
   }
   if (compiled_math_is_integral_node(node.kind)) {
     if (node.integral_kernel_slot == semantic::kInvalidIndex) {
       return false;
     }
     terms->push_back(
-        CompiledMathSourceProductTermBuild{{}, {}, {node_id}, {}, sign});
-    return true;
-  }
-  if ((node.kind == CompiledMathNodeKind::ExprUpperBoundDensity ||
-       node.kind == CompiledMathNodeKind::ExprUpperBoundCdf) &&
-      node.children.size == 1U) {
-    const auto child_id = program.child_nodes[
-        static_cast<std::size_t>(node.children.offset)];
-    if (initial_state) return compiled_math_expand_source_product_terms(
-        program, child_id, sign, true, terms, clean_signed);
-    std::vector<CompiledMathSourceProductTermBuild> bounded_terms;
-    if (!compiled_math_expand_source_product_terms(
-            program,
-            child_id,
-            sign,
-            initial_state,
-            &bounded_terms,
-            clean_signed)) {
-      return false;
-    }
-    for (auto &term : bounded_terms) {
-      term.expr_upper_factors.push_back(
-          CompiledMathExprUpperFactor{
-              node_id,
-              CompiledMathIntegralExprUpperMode::BeforeScale});
-    }
-    terms->insert(
-        terms->end(),
-        std::make_move_iterator(bounded_terms.begin()),
-        std::make_move_iterator(bounded_terms.end()));
-    if (node.kind == CompiledMathNodeKind::ExprUpperBoundCdf) {
-      terms->push_back(
-          CompiledMathSourceProductTermBuild{
-              {},
-              {},
-              {},
-              {CompiledMathExprUpperFactor{
-                  node_id,
-                  CompiledMathIntegralExprUpperMode::AfterOne}},
-              sign});
-    }
+        CompiledMathSourceProductTermBuild{{}, {}, {node_id}, sign});
     return true;
   }
   if ((node.kind == CompiledMathNodeKind::TimeGate ||
@@ -132,7 +84,6 @@ inline bool compiled_math_expand_source_product_terms(
             program,
             child_id,
             sign,
-            initial_state,
             &gated_terms,
             clean_signed)) {
       return false;
@@ -162,7 +113,6 @@ inline bool compiled_math_expand_source_product_terms(
               program,
               child_id,
               sign,
-              initial_state,
               terms,
               clean_signed)) {
         return false;
@@ -174,7 +124,7 @@ inline bool compiled_math_expand_source_product_terms(
     const auto child_id = program.child_nodes[
         static_cast<std::size_t>(node.children.offset)];
     return compiled_math_expand_source_product_terms(
-        program, child_id, -sign, initial_state, terms, clean_signed);
+        program, child_id, -sign, terms, clean_signed);
   }
   if (node.kind == CompiledMathNodeKind::ClampProbability &&
       node.children.size == 1U) {
@@ -184,15 +134,15 @@ inline bool compiled_math_expand_source_product_terms(
     const auto child_id = program.child_nodes[
         static_cast<std::size_t>(node.children.offset)];
     return compiled_math_expand_source_product_terms(
-        program, child_id, sign, initial_state, terms, clean_signed);
+        program, child_id, sign, terms, clean_signed);
   }
   if (node.kind == CompiledMathNodeKind::Complement &&
       node.children.size == 1U) {
     const auto child_id = program.child_nodes[
         static_cast<std::size_t>(node.children.offset)];
-    terms->push_back(CompiledMathSourceProductTermBuild{{}, {}, {}, {}, sign});
+    terms->push_back(CompiledMathSourceProductTermBuild{{}, {}, {}, sign});
     return compiled_math_expand_source_product_terms(
-        program, child_id, -sign, initial_state, terms, clean_signed);
+        program, child_id, -sign, terms, clean_signed);
   }
   if (node.kind != CompiledMathNodeKind::Product) {
     return false;
@@ -208,7 +158,6 @@ inline bool compiled_math_expand_source_product_terms(
             program,
             child_id,
             1.0,
-            initial_state,
             &child_terms,
             clean_signed)) {
       return false;
@@ -253,16 +202,6 @@ inline bool compiled_math_expand_source_product_terms(
             combined.integral_factor_nodes.end(),
             rhs.integral_factor_nodes.begin(),
             rhs.integral_factor_nodes.end());
-        combined.expr_upper_factors.reserve(
-            lhs.expr_upper_factors.size() + rhs.expr_upper_factors.size());
-        combined.expr_upper_factors.insert(
-            combined.expr_upper_factors.end(),
-            lhs.expr_upper_factors.begin(),
-            lhs.expr_upper_factors.end());
-        combined.expr_upper_factors.insert(
-            combined.expr_upper_factors.end(),
-            rhs.expr_upper_factors.begin(),
-            rhs.expr_upper_factors.end());
         if (combined.sign != 0.0) {
           next_terms.push_back(std::move(combined));
         }
@@ -278,7 +217,6 @@ inline bool compiled_math_collect_source_product_terms(
     CompiledMathProgram *program,
     const semantic::Index node_id,
     const double sign,
-    const bool initial_state,
     std::vector<CompiledMathSourceProductTerm> *terms,
     bool *clean_signed) {
   std::vector<CompiledMathSourceProductTermBuild> built_terms;
@@ -286,7 +224,6 @@ inline bool compiled_math_collect_source_product_terms(
       *program,
       node_id,
       sign,
-      initial_state,
       &built_terms,
       clean_signed)) {
     return false;
@@ -313,7 +250,7 @@ inline bool compiled_math_collect_source_product_terms(
               source_node.source_view_id,
               source_node.time_id,
               source_node.aux_id,
-              source_node.kind});
+              source_node.kind, source_node.aux2_id == 1});
     }
     const auto time_gate_offset = static_cast<semantic::Index>(
         program->time_gate_nodes.size());
@@ -327,12 +264,6 @@ inline bool compiled_math_collect_source_product_terms(
         program->integral_factor_nodes.end(),
         built.integral_factor_nodes.begin(),
         built.integral_factor_nodes.end());
-    const auto expr_upper_offset = static_cast<semantic::Index>(
-        program->expr_upper_factors.size());
-    program->expr_upper_factors.insert(
-        program->expr_upper_factors.end(),
-        built.expr_upper_factors.begin(),
-        built.expr_upper_factors.end());
     CompiledMathSourceProductTerm term;
     term.source_value_factors = CompiledMathIndexSpan{
         factor_offset,
@@ -343,9 +274,7 @@ inline bool compiled_math_collect_source_product_terms(
     term.integral_factor_nodes = CompiledMathIndexSpan{
         integral_factor_offset,
         static_cast<semantic::Index>(built.integral_factor_nodes.size())};
-    term.expr_upper_factors = CompiledMathIndexSpan{
-        expr_upper_offset,
-        static_cast<semantic::Index>(built.expr_upper_factors.size())};
+
     term.sign = built.sign;
     terms->push_back(term);
   }
@@ -359,7 +288,8 @@ inline bool compiled_math_same_source_product_channel(
   return channel.source_id == factor.source_id &&
          channel.source_view_id == effective_source_view_id &&
          channel.time_id == factor.time_id &&
-         channel.time_cap_id == factor.time_cap_id;
+         channel.time_cap_id == factor.time_cap_id &&
+         channel.cdf_strict == factor.cdf_strict;
 }
 
 inline std::uint8_t compiled_math_source_factor_channel_mask(
@@ -414,6 +344,7 @@ inline void compiled_math_compile_source_product_channels(
               effective_source_view_id,
               factor.time_id,
               factor.time_cap_id,
+              factor.cdf_strict,
               required_channels});
     } else {
       program->source_product_channels[
@@ -431,7 +362,7 @@ inline bool compiled_math_same_source_factor(
          lhs.source_view_id == rhs.source_view_id &&
          lhs.time_id == rhs.time_id &&
          lhs.time_cap_id == rhs.time_cap_id &&
-         lhs.kind == rhs.kind;
+         lhs.kind == rhs.kind && lhs.cdf_strict == rhs.cdf_strict;
 }
 
 inline std::vector<CompiledMathSourceValueFactor>
@@ -516,7 +447,6 @@ inline bool compiled_math_plan_execution(
     CompiledMathProgram *program,
     const semantic::Index node_id,
     const semantic::Index source_view_id,
-    const bool initial_state,
     CompiledMathExecutionPlan *execution) {
   std::vector<CompiledMathSourceProductTerm> source_product_terms;
   bool clean_signed_source_sum = false;
@@ -528,20 +458,16 @@ inline bool compiled_math_plan_execution(
       program->time_gate_nodes.size();
   const auto integral_factor_node_mark =
       program->integral_factor_nodes.size();
-  const auto expr_upper_factor_mark =
-      program->expr_upper_factors.size();
   if (compiled_math_collect_source_product_terms(
           program,
           node_id,
           1.0,
-          initial_state,
           &source_product_terms,
           &clean_signed_source_sum)) {
     if (source_product_terms.size() == 1U &&
         source_product_terms.front().sign == 1.0 &&
         source_product_terms.front().time_gate_nodes.empty() &&
-        source_product_terms.front().integral_factor_nodes.empty() &&
-        source_product_terms.front().expr_upper_factors.empty()) {
+        source_product_terms.front().integral_factor_nodes.empty()) {
       execution->kind = CompiledMathExecutionKind::SourceProduct;
       execution->source_value_factors =
           source_product_terms.front().source_value_factors;
@@ -573,7 +499,6 @@ inline bool compiled_math_plan_execution(
   program->source_product_channels.resize(source_product_channel_mark);
   program->time_gate_nodes.resize(time_gate_node_mark);
   program->integral_factor_nodes.resize(integral_factor_node_mark);
-  program->expr_upper_factors.resize(expr_upper_factor_mark);
   *execution = CompiledMathExecutionPlan{};
   return false;
 }
@@ -582,9 +507,7 @@ inline void compiled_math_plan_root_executions(
     CompiledMathProgram *program) {
   for (auto &root : program->roots) {
     compiled_math_plan_execution(
-        program, root.node_id, 0, false, &root.execution);
-    compiled_math_plan_execution(
-        program, root.node_id, 0, true, &root.initial_execution);
+        program, root.node_id, 0, &root.execution);
   }
 }
 
@@ -614,14 +537,7 @@ inline semantic::Index compiled_math_integral_kernel_slot(
       program,
       program->roots[root_pos].node_id,
       source_view_id,
-      false,
       &kernel.execution);
-  compiled_math_plan_execution(
-      program,
-      program->roots[root_pos].node_id,
-      source_view_id,
-      true,
-      &kernel.initial_execution);
   program->integral_kernels.push_back(kernel);
   return slot;
 }

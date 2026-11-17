@@ -11,7 +11,7 @@ namespace detail {
 
 inline constexpr std::size_t kAdaptiveNodeBatchSize = 512U;
 inline constexpr double kAdaptiveAbsoluteTolerance = 1e-12;
-inline constexpr double kAdaptiveRelativeTolerance = 1e-3;
+inline constexpr double kAdaptiveRelativeTolerance = 1e-6;
 inline constexpr std::size_t kAdaptiveMaximumEvaluations = 6000U;
 
 struct AdaptiveLanePanel {
@@ -148,7 +148,7 @@ struct AdaptiveNoRefinement {
   void operator()(AdaptiveLaneWorkspace *) const noexcept {}
 };
 
-template <std::size_t Order = 15U, std::size_t InitialPanels = 1U,
+template <std::size_t Order = 21U, std::size_t InitialPanels = 1U,
           typename Evaluate, typename Refine = AdaptiveNoRefinement>
 inline void adaptive_integrate_lane_batch(
     const std::size_t lane_count,

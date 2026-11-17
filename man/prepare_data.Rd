@@ -34,8 +34,8 @@ data into one row per accumulator per trial for \code{\link[=log_likelihood]{log
 are numbered consecutively in input order. To supply accumulator-specific
 onsets, include \code{trials} and \code{racer} columns with one complete accumulator
 block per trial in model order. Repeat each trial's response and component
-values across its block. An \code{onset} replaces a fixed onset or adds an offset
-to a chained onset. Omit it to use model defaults.
+values across its block. An \code{onset} replaces a fixed onset or adds a
+nonnegative delay to a chained onset. Omit it to use model defaults.
 
 \strong{Mixtures.} A nonmissing \code{component} label conditions on that component.
 An omitted or \code{NA} label averages over the model's mixture probabilities.

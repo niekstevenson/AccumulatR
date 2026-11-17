@@ -170,9 +170,7 @@
     label <- out$label
     opts <- out$options
     is_direct <- .outcome_is_direct_event(out, acc_ids, pool_ids)
-    if (!is_direct) {
-      issues <- c(issues, sprintf("%s (must be a direct event outcome)", label))
-    } else {
+    if (is_direct) {
       direct_sources <- c(direct_sources, out$expr$source)
       direct_labels <- c(direct_labels, label)
     }
@@ -185,8 +183,7 @@
   }
   if (length(issues) > 0L) {
     stop(
-      "n_outcomes > 1 currently supports only direct event outcomes ",
-      "with no guess/map_outcome_to options. Invalid outcomes: ",
+      "n_outcomes > 1 does not support guess/map_outcome_to options. Invalid outcomes: ",
       paste(unique(issues), collapse = ", ")
     )
   }

@@ -31,12 +31,6 @@ struct ExactSourceOrderFact {
   semantic::Index after_source_id{semantic::kInvalidIndex};
 };
 
-struct ExactTimedExprUpperBound {
-  semantic::Index expr_id{semantic::kInvalidIndex};
-  double time{std::numeric_limits<double>::quiet_NaN()};
-  double normalizer{0.0};
-};
-
 struct ExactRelationTemplate {
   std::vector<semantic::Index> source_ids;
   std::vector<ExactRelation> relations;
@@ -46,12 +40,8 @@ struct ExactRelationTemplate {
   }
 };
 
-inline double clean_signed_value(const double value,
-                                 const double eps = 1e-15) {
-  if (!std::isfinite(value)) {
-    return 0.0;
-  }
-  return std::fabs(value) <= eps ? 0.0 : value;
+inline double clean_signed_value(const double value) {
+  return std::isfinite(value) ? value : 0.0;
 }
 
 } // namespace detail

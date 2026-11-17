@@ -12,8 +12,8 @@
 #'   complete `trials`/`racer` blocks in model order. It may supply per-trial
 #'   `component` and per-accumulator `onset` values. Repeat a component label
 #'   across all rows of its trial; `NA` draws a component from the mixture.
-#'   An onset value replaces a fixed onset or adds a delay to a chained onset;
-#'   `NA` uses the onset specified in the model.
+#'   An onset value replaces a fixed onset or adds a nonnegative delay to a
+#'   chained onset; `NA` uses the onset specified in the model.
 #' @param seed Optional seed passed to [set.seed()]. If `NULL`, use the current
 #'   state of R's random-number generator.
 #' @param keep_detail If `TRUE`, attach a `details` list containing latent

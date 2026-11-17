@@ -13,15 +13,12 @@ constexpr std::size_t kExactLaneTileSize = 512U;
 struct ExactStepLaneInput {
   const ParamView *params{nullptr};
   const std::uint8_t *shared_started{nullptr};
-  const ExactSequenceState *sequence_state{nullptr};
   double observed_time{0.0};
-  const std::vector<std::uint8_t> *used_outcomes{nullptr};
 };
 
 struct ExactStepLaneWorkspace {
   explicit ExactStepLaneWorkspace(const ExactVariantPlan &plan)
       : executor(plan.compiled_math),
-        initial_state(make_exact_sequence_state(plan)),
         source_state(plan, kExactLaneTileSize) {
     step_inputs.reserve(kExactLaneTileSize);
     input_weights.reserve(kExactLaneTileSize);
@@ -42,10 +39,8 @@ struct ExactStepLaneWorkspace {
         CompiledMathTimeSlot::Observed) * frame.stride;
     for (std::size_t lane = 0; lane < lane_count; ++lane) {
       const auto &input = lanes[lane];
-      frame.has_sequence_history |= input.sequence_state->has_history;
-      source_state.bind_lane(lane, *input.sequence_state, *input.params, input.shared_started);
+      source_state.bind_lane(lane, *input.params, input.shared_started);
       frame.time_values[observed + lane] = input.observed_time;
-      frame.used_outcomes[lane] = input.used_outcomes;
     }
     frame.time_valid[static_cast<std::size_t>(
         CompiledMathTimeSlot::Observed)] = 1U;
@@ -98,7 +93,6 @@ struct ExactStepLaneWorkspace {
   }
 
   CompiledLaneExecutor executor;
-  ExactSequenceState initial_state;
   ExactLaneSourceState source_state;
   std::vector<double> root_values;
   std::vector<ExactStepLaneInput> step_inputs;
@@ -136,44 +130,11 @@ inline void evaluate_exact_outcome_density_lanes(
   const auto root_id = plan.compiled_outcomes[
       static_cast<std::size_t>(target_idx)].total_probability_root_id;
   const auto &root = plan.compiled_math.roots[static_cast<std::size_t>(root_id)];
-  const auto &execution = frame->has_sequence_history
-                              ? root.execution : root.initial_execution;
+  const auto &execution = root.execution;
   evaluate_compiled_lane_root(
       plan, root_id, &workspace->executor, frame, lane_count, out);
   if (execution.kind != CompiledMathExecutionKind::SourceProduct) {
     for (auto &value : *out) value = safe_density(value);
-  }
-}
-
-inline void evaluate_exact_ranked_step_lanes(
-    const ExactVariantPlan &plan,
-    const ExactStepLaneInput *lanes,
-    const std::size_t lane_count,
-    const semantic::Index target_idx,
-    ExactStepLaneWorkspace *workspace,
-    std::vector<double> *transition_values,
-    std::vector<double> *readiness_values) {
-  auto &frame = workspace->prepare(lanes, lane_count);
-  const auto &outcome = plan.compiled_outcomes[static_cast<std::size_t>(target_idx)];
-  transition_values->resize(outcome.transitions.size() * lane_count);
-  for (std::size_t i = 0; i < outcome.transitions.size(); ++i) {
-    evaluate_compiled_lane_root(
-        plan, outcome.transitions[i].probability_root_id,
-        &workspace->executor, &frame, lane_count, &workspace->root_values);
-    for (std::size_t lane = 0; lane < lane_count; ++lane) {
-      (*transition_values)[i * lane_count + lane] =
-          safe_density(workspace->root_values[lane]);
-    }
-  }
-  readiness_values->resize(outcome.readiness_root_ids.size() * lane_count);
-  for (std::size_t i = 0; i < outcome.readiness_root_ids.size(); ++i) {
-    evaluate_compiled_lane_root(
-        plan, outcome.readiness_root_ids[i],
-        &workspace->executor, &frame, lane_count, &workspace->root_values);
-    for (std::size_t lane = 0; lane < lane_count; ++lane) {
-      (*readiness_values)[i * lane_count + lane] =
-          clamp_probability(workspace->root_values[lane]);
-    }
   }
 }
 

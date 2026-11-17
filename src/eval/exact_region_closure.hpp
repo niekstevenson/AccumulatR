@@ -97,9 +97,12 @@ inline ExactOrderRegionTimeClosure exact_order_region_build_time_closure(
   }
   const auto zero_time_id =
       static_cast<semantic::Index>(CompiledMathTimeSlot::Zero);
+  // Observations are nonnegative; latent completions may precede time zero.
   for (const auto time_id : closure.time_ids) {
-    exact_order_region_set_time_relation(
-        &closure, zero_time_id, time_id, false);
+    if (time_id < -1 || time_id == static_cast<semantic::Index>(CompiledMathTimeSlot::Observed) ||
+        time_id == static_cast<semantic::Index>(CompiledMathTimeSlot::Infinity)) {
+      exact_order_region_set_time_relation(&closure, zero_time_id, time_id, false);
+    }
   }
   for (const auto &equality : term.equalities) {
     if (equality.origin !=
@@ -215,6 +218,10 @@ inline ExactOrderRegionTimeClosure exact_order_region_build_time_closure(
                          ? equality.rhs_time_id
                          : closure.representative[rhs_pos];
     if (lhs == rhs) {
+      continue;
+    }
+    if (equality.origin == ExactRegionEqualityOrigin::SharedLatentIdentity &&
+        exact_order_region_time_is_special(lhs) && exact_order_region_time_is_special(rhs)) {
       continue;
     }
     if (equality.origin ==
@@ -468,7 +475,7 @@ inline void exact_order_region_append_exact(
   }
   for (const auto &bound : exact_region_upper_source_atoms(*term)) {
     if (bound.source_id == source_id) {
-      if (bound.time_id == time_id) {
+      if (bound.time_id == time_id && !bound.inclusive) {
         term->impossible = true;
         return;
       }
@@ -502,7 +509,8 @@ inline void exact_order_region_append_lower(
   }
   const auto upper = exact_region_upper_source_atoms(*term);
   for (const auto &bound : upper) {
-    if (bound.source_id == source_id && bound.time_id == time_id) {
+    if (bound.source_id == source_id && bound.time_id == time_id &&
+        (!bound.inclusive || !inclusive)) {
       term->impossible = true;
       return;
     }
@@ -540,7 +548,8 @@ inline void exact_order_region_append_upper(
   }
   const auto lower = exact_region_lower_source_atoms(*term);
   for (const auto &bound : lower) {
-    if (bound.source_id == source_id && bound.time_id == time_id) {
+    if (bound.source_id == source_id && bound.time_id == time_id &&
+        (!bound.inclusive || !inclusive)) {
       term->impossible = true;
       return;
     }
@@ -975,8 +984,9 @@ inline bool exact_order_region_source_bounds_consistent(
       if (lower.source_id != upper.source_id) {
         continue;
       }
-      if (exact_order_region_canonical_relation(
-              closure, upper.time_id, lower.time_id) != 0U) {
+      const auto relation = exact_order_region_canonical_relation(
+          closure, upper.time_id, lower.time_id);
+      if (relation == 2U || (relation != 0U && (!upper.inclusive || !lower.inclusive))) {
         return false;
       }
     }
@@ -1024,8 +1034,9 @@ inline void exact_order_region_canonicalize_term(ExactRegionCell *term) {
           source.time_id == other.time_id) {
         continue;
       }
-      if (exact_order_region_canonical_relation(
-              closure, source.time_id, other.time_id) != 0U) {
+      const auto relation = exact_order_region_canonical_relation(
+          closure, source.time_id, other.time_id);
+      if (relation == 2U || (relation != 0U && (source.inclusive || !other.inclusive))) {
         dominated = true;
         break;
       }
@@ -1043,8 +1054,9 @@ inline void exact_order_region_canonicalize_term(ExactRegionCell *term) {
           source.time_id == other.time_id) {
         continue;
       }
-      if (exact_order_region_canonical_relation(
-              closure, other.time_id, source.time_id) != 0U) {
+      const auto relation = exact_order_region_canonical_relation(
+          closure, other.time_id, source.time_id);
+      if (relation == 2U || (relation != 0U && (source.inclusive || !other.inclusive))) {
         dominated = true;
         break;
       }

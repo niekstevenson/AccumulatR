@@ -1126,31 +1126,6 @@ exact_projection_coupled_relation_factors(
   return out;
 }
 
-inline std::vector<ExactOrderRegionExprValueFactor>
-exact_projection_materializable_relation_factors(
-    const ExactRegionCell &term) {
-  std::vector<ExactOrderRegionExprValueFactor> out;
-  for (const auto &factor : exact_region_expr_atoms(term)) {
-    if (!factor.density) {
-      out.push_back(factor);
-    }
-  }
-  std::sort(out.begin(), out.end(), exact_order_region_expr_factor_less);
-  out.erase(
-      std::unique(
-          out.begin(),
-          out.end(),
-          [](const auto &lhs, const auto &rhs) {
-            return lhs.expr_id == rhs.expr_id &&
-                   lhs.time_id == rhs.time_id &&
-                   lhs.before == rhs.before &&
-                   lhs.inclusive == rhs.inclusive &&
-                   lhs.density == rhs.density;
-          }),
-      out.end());
-  return out;
-}
-
 inline bool exact_projection_materialize_relation_factor(
     const ExactVariantBuildState &plan,
     const ExactRegionCell &term,
@@ -1395,11 +1370,13 @@ inline bool exact_projection_plan_cell_memoized(
     plan.projection_planner = std::make_shared<ExactProjectionPlannerState>();
   }
   auto &state = *plan.projection_planner;
-  const auto materializable_relations =
-      ops != nullptr && ops->expand_relation != nullptr
-          ? exact_projection_materializable_relation_factors(term)
-          : std::vector<ExactOrderRegionExprValueFactor>{};
-  const bool builder_neutral = materializable_relations.empty();
+  // An independent relation is evaluated by its own distribution compiler.
+  // Expanding it here cannot expose dependencies on the surrounding region;
+  // it only duplicates that compiler's work and can enumerate an exponential
+  // number of event orderings before the cost bound is even available.
+  const auto coupled_relations =
+      exact_projection_coupled_relation_factors(plan, term, ops);
+  const bool builder_neutral = coupled_relations.empty();
   ExactProjectionMemoKey key{
       term,
       blocked_time_ids,
@@ -1429,8 +1406,6 @@ inline bool exact_projection_plan_cell_memoized(
   if (term.impossible || term.sign == 0.0) {
     best = exact_projection_make_zero_plan(builder);
   } else {
-    const auto coupled_relations =
-        exact_projection_coupled_relation_factors(plan, term, ops);
     const auto projection_candidates =
         exact_order_region_projection_candidates(
             plan, term, blocked_time_ids);
@@ -1461,7 +1436,7 @@ inline bool exact_projection_plan_cell_memoized(
     }
 
     if (ops != nullptr && ops->expand_relation != nullptr) {
-      for (const auto &factor : materializable_relations) {
+      for (const auto &factor : coupled_relations) {
         auto materialized =
             exact_projection_make_materialized_plan(
                 plan,

@@ -1254,9 +1254,9 @@ inline bool exact_order_region_materialize_relation_factors(
     changed = false;
     ExactOrderRegionExpr next = exact_order_region_zero();
     for (const auto &term : region.terms) {
-      const auto factors = exact_projection_materializable_relation_factors(term);
       bool expanded = false;
-      for (const auto &factor : factors) {
+      for (const auto &factor : exact_region_expr_atoms(term)) {
+        if (factor.density) continue;
         ExactOrderRegionExpr materialized;
         if (!exact_projection_materialize_relation_factor(
                 plan,

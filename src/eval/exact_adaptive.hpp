@@ -11,7 +11,7 @@ namespace detail {
 
 inline constexpr std::size_t kAdaptiveNodeBatchSize = 512U;
 inline constexpr double kAdaptiveAbsoluteTolerance = 1e-12;
-inline constexpr double kAdaptiveRelativeTolerance = 1e-6;
+inline constexpr double kAdaptiveRelativeTolerance = 1e-3;
 inline constexpr std::size_t kAdaptiveMaximumEvaluations = 6000U;
 
 struct AdaptiveLanePanel {
@@ -160,15 +160,15 @@ inline void adaptive_integrate_lane_batch(
     const double absolute_tolerance = kAdaptiveAbsoluteTolerance,
     const double relative_tolerance = kAdaptiveRelativeTolerance,
     const double *absolute_scales = nullptr,
-    const double *tolerance_divisors = nullptr,
+    const double *absolute_divisors = nullptr,
     Refine refine = {}) {
   const auto converged = [&](std::size_t lane) {
     const auto &state = workspace->lanes[lane];
     const double absolute = absolute_scales == nullptr ? absolute_tolerance
         : absolute_tolerance / absolute_scales[lane];
-    const double divisor = tolerance_divisors == nullptr ? 1.0 : tolerance_divisors[lane];
+    const double divisor = absolute_divisors == nullptr ? 1.0 : absolute_divisors[lane];
     return adaptive_integral_converged(state.value, state.error,
-        absolute / divisor, relative_tolerance / divisor);
+        absolute / divisor, relative_tolerance);
   };
   if (workspace->lanes.size() < lane_count) {
     workspace->lanes.resize(lane_count);

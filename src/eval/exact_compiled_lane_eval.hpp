@@ -340,8 +340,6 @@ inline void evaluate_compiled_lane_integral_node(
   const auto &program = plan.compiled_math;
   const auto &kernel = program.integral_kernels[
       static_cast<std::size_t>(node.integral_kernel_slot)];
-  const double absolute_tolerance = kernel.nonnegative
-      ? std::numeric_limits<double>::min() : kAdaptiveAbsoluteTolerance;
   auto &scratch = executor->scratch(integral_depth * 4U);
   scratch.ensure(kAdaptiveNodeBatchSize);
   scratch.integral_lower.assign(lane_count, -std::numeric_limits<double>::infinity());
@@ -355,7 +353,7 @@ inline void evaluate_compiled_lane_integral_node(
             std::numeric_limits<double>::infinity()
         ? executor->terminal_relative_tolerance : kAdaptiveRelativeTolerance;
     return adaptive_integral_converged(estimate.value, estimate.error,
-        absolute_tolerance / scale, relative);
+        kAdaptiveAbsoluteTolerance / scale, relative);
   };
   bool has_infinite_upper = false;
   for (std::size_t request = 0U; request < lane_count; ++request) {
@@ -521,16 +519,16 @@ inline void evaluate_compiled_lane_integral_node(
     };
     adaptive_integrate_lane_batch<21, 2>(lane_count, scratch.integral_lower.data(),
         scratch.integral_upper.data(), evaluate, &scratch.adaptive, out,
-        absolute_tolerance, executor->terminal_relative_tolerance, scales, nullptr, refine);
+        kAdaptiveAbsoluteTolerance, executor->terminal_relative_tolerance, scales, nullptr, refine);
   } else {
     adaptive_integrate_lane_batch(lane_count, scratch.integral_lower.data(),
         scratch.integral_upper.data(), evaluate, &scratch.adaptive, out,
-        absolute_tolerance, kAdaptiveRelativeTolerance, scales,
-        shared ? scratch.cumulative.tolerance_divisors.data() : nullptr);
+        kAdaptiveAbsoluteTolerance, kAdaptiveRelativeTolerance, scales,
+        shared ? scratch.cumulative.absolute_divisors.data() : nullptr);
   }
   if (shared) {
     finish_cumulative_lanes(lane_count, evaluate, &scratch.adaptive,
-        &scratch.cumulative, out, absolute_scales, absolute_tolerance);
+        &scratch.cumulative, out, absolute_scales);
   }
   for (std::size_t request = 0; request < lane_count; ++request) {
     const auto lane = static_cast<std::size_t>(

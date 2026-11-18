@@ -11,7 +11,7 @@ inline constexpr std::size_t kCumulativeMinimumRequests = 4U;
 struct CumulativeLaneWorkspace {
   std::vector<std::uint64_t> keys, hashes;
   std::vector<std::size_t> order, previous;
-  std::vector<double> errors, values, lower, upper, refine_upper, tolerance_divisors;
+  std::vector<double> errors, values, lower, upper, refine_upper, absolute_divisors;
 };
 
 // Exact parameter equality only; no sharing of numerical results across particles.
@@ -78,7 +78,7 @@ inline bool prepare_cumulative_lanes(
       if (!shared) {
         work->lower.assign(lower, lower + count);
         work->upper.assign(upper, upper + count);
-        work->tolerance_divisors.assign(count, 1.0);
+        work->absolute_divisors.assign(count, 1.0);
         shared = true;
       }
       std::size_t intervals = 1;
@@ -86,7 +86,7 @@ inline bool prepare_cumulative_lanes(
         intervals += reverse ? lower[work->order[i]] < lower[work->order[i - 1]]
                             : upper[work->order[i]] > upper[work->order[i - 1]];
       for (std::size_t i = begin; i < end; ++i)
-        work->tolerance_divisors[work->order[i]] = intervals;
+        work->absolute_divisors[work->order[i]] = intervals;
       for (std::size_t i = begin + 1; i < end; ++i) {
         const auto current = work->order[i], previous = work->order[i-1];
         if (reverse) upper[current] = std::min(upper[current], lower[previous]);
@@ -104,7 +104,7 @@ inline void finish_cumulative_lanes(
     const std::size_t count,
     Evaluate &evaluate, AdaptiveLaneWorkspace *adaptive,
     CumulativeLaneWorkspace *work, std::vector<double> *out,
-    const double *absolute_scales, const double absolute_tolerance) {
+    const double *absolute_scales) {
   work->errors.resize(count);
   for (std::size_t i = 0; i < count; ++i) work->errors[i] = adaptive->lanes[i].error;
   work->refine_upper.clear();
@@ -116,7 +116,7 @@ inline void finish_cumulative_lanes(
     }
     // Signed integrands may cancel: enforce the error budget on every cumulative value.
     if (!adaptive_integral_converged((*out)[i], work->errors[i],
-            absolute_tolerance / (absolute_scales == nullptr ? 1.0 : absolute_scales[i]),
+            kAdaptiveAbsoluteTolerance / (absolute_scales == nullptr ? 1.0 : absolute_scales[i]),
             kAdaptiveRelativeTolerance)) {
       if (work->refine_upper.empty()) work->refine_upper.assign(count, -std::numeric_limits<double>::infinity());
       work->refine_upper[i] = work->upper[i];
@@ -125,7 +125,7 @@ inline void finish_cumulative_lanes(
   if (!work->refine_upper.empty()) {
     adaptive_integrate_lane_batch(count, work->lower.data(), work->refine_upper.data(),
         evaluate, adaptive, &work->values,
-        absolute_tolerance, kAdaptiveRelativeTolerance, absolute_scales);
+        kAdaptiveAbsoluteTolerance, kAdaptiveRelativeTolerance, absolute_scales);
     for (std::size_t i = 0; i < count; ++i) {
       if (work->refine_upper[i] > work->lower[i]) {
         (*out)[i] = work->values[i];

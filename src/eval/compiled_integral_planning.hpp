@@ -114,7 +114,6 @@ inline void compiled_integral_support(ExactVariantBuildState *plan,
 inline void compile_cumulative_integral_dependencies(ExactVariantBuildState *plan) {
   auto *program = &plan->compiled_math;
   for (auto &kernel : program->integral_kernels) {
-    kernel.nonnegative = probability_expression_sign(*program, program->roots[kernel.root_id].node_id) > 0;
     std::vector<semantic::Index> bound{kernel.bind_time_id};
     auto &leaves = kernel.cumulative_leaves;
     compiled_integral_dependencies(*program,

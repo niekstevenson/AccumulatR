@@ -138,7 +138,6 @@ struct CompiledMathRoot {
 };
 
 struct CompiledMathIntegralKernel {
-  bool nonnegative{false};
   semantic::Index root_id{semantic::kInvalidIndex};
   semantic::Index bind_time_id{semantic::kInvalidIndex};
   CompiledMathExecutionPlan execution{};

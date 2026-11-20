@@ -245,6 +245,35 @@ testthat::test_that("exact identity likelihood matches RDM top-1 formula", {
   testthat::expect_equal(out, sum(expected), tolerance = 1e-10)
 })
 
+testthat::test_that("zero-start-range RDM remains accurate for large drift-boundary products", {
+  spec <- race_spec() |>
+    add_accumulator("a", "rdm") |>
+    add_accumulator("b", "lognormal") |>
+    add_outcome("A", "a") |>
+    add_outcome("B", "b") |>
+    test_separate_all_parameters()
+
+  for (v in c(3, 50, 150)) for (s in c(0.7, 1.3)) {
+    B <- 13
+    t <- (B / v) * c(0.8, 0.95, 1, 1.05, 1.2)
+    k <- B / s
+    l <- v / s
+    cdf <- pnorm((l * t - k) / sqrt(t)) +
+      exp(2 * k * l + pnorm(-(l * t + k) / sqrt(t), log.p = TRUE))
+    pdf <- k * exp(-(l * t - k)^2 / (2 * t)) / sqrt(2 * pi * t^3)
+    params <- c(a.v = v, a.B = B, a.A = 0, a.s = s, a.t0 = 0,
+                b.m = log(B / v), b.s = 0.5, b.t0 = 0)
+    for (response in c("A", "B")) {
+      data <- data.frame(trials = seq_along(t), R = response, rt = t)
+      density <- if (response == "A") pdf * plnorm(t, log(B / v), 0.5, lower.tail = FALSE) else
+        dlnorm(t, log(B / v), 0.5) * pmax(0, 1 - cdf)
+      expected <- sum(pmax(-700, log(density)))
+      testthat::expect_equal(run_public_loglik(spec, data, params, min_ll = -700),
+                            expected, tolerance = 1e-7)
+    }
+  }
+})
+
 testthat::test_that("exact identity likelihood truncates exgauss at the elapsed-time lower bound", {
   spec <- race_spec() |>
     add_accumulator("a", "exgauss") |>

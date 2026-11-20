@@ -414,24 +414,13 @@ inline void evaluate_rdm_degenerate_group(
   constexpr bool need_pdf = (Mask & kLeafChannelPdf) != 0U;
   constexpr bool need_cdf =
       (Mask & (kLeafChannelCdf | kLeafChannelSurvival)) != 0U;
-  constexpr std::size_t normal_count = need_cdf ? 2U : 0U;
-  constexpr std::size_t pdf_exponent_count = need_pdf ? 1U : 0U;
-  constexpr std::size_t cdf_exponent_count = need_cdf ? 1U : 0U;
-  constexpr std::size_t exponent_count =
-      normal_count + pdf_exponent_count + cdf_exponent_count;
-  constexpr std::size_t operand_count = need_pdf ? 2U : 0U;
-  input->ensure_work(
-      count, 2U * exponent_count + 2U * normal_count + operand_count);
+  input->ensure_work(count, 2U + (need_pdf ? 1U : 0U) + (need_cdf ? 2U : 0U));
   auto *exponent_arguments = input->work_plane(0U);
-  auto *factors = input->work_plane(exponent_count);
-  auto *exponentials =
-      input->work_plane(exponent_count + normal_count);
-  auto *normal_cdf = input->work_plane(
-      2U * exponent_count + normal_count);
-  auto *k_values = need_pdf
-      ? input->work_plane(2U * exponent_count + 2U * normal_count)
-      : nullptr;
-  auto *sqrt_x = need_pdf ? k_values + count : nullptr;
+  auto *exponentials = input->work_plane(1U);
+  auto *pdf_factors = need_pdf ? input->work_plane(2U) : nullptr;
+  auto *normal_factors = need_cdf
+      ? input->work_plane(2U + (need_pdf ? 1U : 0U)) : nullptr;
+  auto *tail_factors = need_cdf ? normal_factors + count : nullptr;
   const auto *x = input->elapsed();
   const auto *v = input->parameter(0U);
   const auto *B = input->parameter(1U);
@@ -441,37 +430,22 @@ inline void evaluate_rdm_degenerate_group(
     const double inv_s = 1.0 / s[i];
     const double l = rdm_clamp_drift(v[i] * inv_s);
     const double k = B[i] * inv_s;
+    const double sqt = std::sqrt(x[i]);
+    const double z = (x[i] * l - k) / sqt;
+    exponent_arguments[lane] = -0.5 * z * z;
     if constexpr (need_pdf) {
-      k_values[lane] = k;
-      sqrt_x[lane] = std::sqrt(x[i]);
+      pdf_factors[lane] = k * kInverseSqrtTwoPi / (x[i] * sqt);
     }
     if constexpr (need_cdf) {
-      const double lambda = k * k;
-      const double mu = k / l;
-      const double scale = std::sqrt(lambda / x[i]);
-      const double time_ratio = x[i] / mu;
-      exponent_arguments[lane] = -scale * (1.0 + time_ratio);
-      exponent_arguments[count + lane] = scale * (1.0 - time_ratio);
-      exponent_arguments[
-          (normal_count + pdf_exponent_count) * count + lane] =
-          2.0 * lambda / mu;
-    }
-    if constexpr (need_pdf) {
-      const double delta = x[i] * l - k;
-      exponent_arguments[normal_count * count + lane] =
-          -0.5 * delta * delta / x[i];
+      normal_factors[lane] = prepare_normal_cdf(z);
+      // exp(2*k*l) * Phi(-w) shares the PDF's Gaussian because
+      // 2*k*l - w*w/2 = -z*z/2. Combining them avoids overflow.
+      const double w = (x[i] * l + k) / sqt;
+      tail_factors[lane] =
+          std::copysign(normal_tail_factor(std::fabs(w)), w);
     }
   }
-  if constexpr (need_cdf) {
-    prepare_normal_lanes<true>(
-        exponent_arguments, normal_count * count,
-        factors, exponent_arguments);
-  }
-  exp_lanes(exponent_arguments, exponentials, exponent_count * count);
-  if constexpr (need_cdf) {
-    finish_normal_cdf_lanes(
-        normal_count * count, factors, exponentials, normal_cdf);
-  }
+  exp_lanes(exponent_arguments, exponentials, count);
 
   const auto *q = input->q();
   for (std::size_t lane = 0U; lane < count; ++lane) {
@@ -479,19 +453,16 @@ inline void evaluate_rdm_degenerate_group(
     double base_pdf = 0.0;
     double base_cdf = 0.0;
     if constexpr (need_pdf) {
-      const double k = k_values[lane];
-      base_pdf = safe_density(
-          exponentials[normal_count * count + lane] *
-          (std::fabs(k) * kInverseSqrtTwoPi) / x[i] /
-          sqrt_x[lane]);
+      base_pdf = safe_density(pdf_factors[lane] * exponentials[lane]);
     }
     if constexpr (need_cdf) {
-      const double cdf =
-          normal_cdf[lane] *
-              exponentials[
-                  (normal_count + pdf_exponent_count) * count + lane] +
-          (1.0 - normal_cdf[count + lane]);
-      base_cdf = clamp_probability(cdf);
+      double tail = tail_factors[lane] * exponentials[lane];
+      if (std::signbit(tail_factors[lane])) {
+        const double inv_s = 1.0 / s[i];
+        tail += std::exp(2.0 * B[i] * inv_s * rdm_clamp_drift(v[i] * inv_s));
+      }
+      base_cdf = clamp_probability(
+          finish_normal_cdf(normal_factors[lane], exponentials[lane]) + tail);
     }
     source_lane_store_fill_masked<Mask>(
         out, i,

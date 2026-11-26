@@ -348,11 +348,28 @@ inline void evaluate_exgauss_leaf_batch(
   const auto *tau = input->parameter(2U);
   std::size_t count = 0U;
   for (std::size_t i = 0U; i < input->count; ++i) {
-    if (std::isfinite(x[i]) && x[i] > 0.0) {
-      input->positions[count++] = i;
-    } else {
+    if (!(x[i] > 0.0) || !std::isfinite(x[i])) {
       source_lane_store_fill_masked<Mask>(out, i, x[i] == std::numeric_limits<double>::infinity()
           ? exact_source_finish_base_fill<Mask>(0.0, 1.0, input->q()[i]) : impossible);
+    } else if (input->normalizer()[i] < 0.0) {
+      const double z0 = -mu[i] / sigma[i];
+      const double delta = x[i] / sigma[i];
+      const double ratio = sigma[i] / tau[i];
+      const auto end = scaled_exgauss_tail(z0 + delta, ratio);
+      const double inverse_mass = -input->normalizer()[i];
+      // Difference of log scales is -integral min(z, ratio) dz from z0 to z.
+      const double width = std::min(delta, std::max(0.0, ratio - z0));
+      const double log_scale = -width * (z0 + 0.5 * width) - (delta - width) * ratio;
+      const double pdf = need_pdf ? std::exp(log_scale + std::log(end.exponential * inverse_mass)
+                                             - std::log(tau[i])) : 0.0;
+      const double log_survival = need_cdf ? log_scale + std::log(end.total() * inverse_mass) : 0.0;
+      const double q = input->q()[i];
+      auto fill = exact_source_finish_base_fill<Mask>(pdf, -std::expm1(log_survival), q);
+      if constexpr ((Mask & kLeafChannelSurvival) != 0U)
+        fill.survival = clamp_probability(q + (1.0 - q) * std::exp(log_survival));
+      source_lane_store_fill_masked<Mask>(out, i, fill);
+    } else {
+      input->positions[count++] = i;
     }
   }
   if (count == 0U) {
@@ -382,26 +399,14 @@ inline void evaluate_exgauss_leaf_batch(
     const auto i = input->positions[lane];
     double x_tail = tail_factors[lane] * exponentials[lane];
     if (std::signbit(tail_factors[lane])) x_tail += exponentials[extra_exponential++];
-    const double lower_survival = input->normalizer()[i];
-    if (!(lower_survival > 0.0) || !std::isfinite(lower_survival)) {
-      source_lane_store_fill_masked<Mask>(out, i, impossible);
-      continue;
-    }
-    double base_pdf = 0.0;
-    double base_cdf = 0.0;
-    if constexpr (need_pdf) {
-      base_pdf = (1.0 / tau[i]) * x_tail / lower_survival;
-    }
-    if constexpr (need_cdf) {
-      const double survival =
-          finish_normal_cdf(factors[lane], exponentials[lane]) +
-          x_tail;
-      base_cdf = clamp_probability(
-          1.0 - survival / lower_survival);
-    }
-    source_lane_store_fill_masked<Mask>(
-        out, i,
-        exact_source_finish_base_fill<Mask>(base_pdf, base_cdf, q[i]));
+    const double inverse_mass = input->normalizer()[i];
+    const double pdf = need_pdf ? (x_tail * inverse_mass) / tau[i] : 0.0;
+    const double survival = need_cdf ? (finish_normal_cdf(factors[lane], exponentials[lane])
+                                        + x_tail) * inverse_mass : 0.0;
+    auto fill = exact_source_finish_base_fill<Mask>(pdf, 1.0 - survival, q[i]);
+    if constexpr ((Mask & kLeafChannelSurvival) != 0U)
+      fill.survival = clamp_probability(q[i] + (1.0 - q[i]) * survival);
+    source_lane_store_fill_masked<Mask>(out, i, fill);
   }
 }
 

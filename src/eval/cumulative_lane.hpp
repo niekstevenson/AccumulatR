@@ -99,12 +99,12 @@ inline bool prepare_cumulative_lanes(
   return shared;
 }
 
-template <typename Evaluate>
+template <typename Evaluate, typename Seed>
 inline void finish_cumulative_lanes(
     const std::size_t count,
     Evaluate &evaluate, AdaptiveLaneWorkspace *adaptive,
     CumulativeLaneWorkspace *work, std::vector<double> *out,
-    const double *absolute_scales) {
+    const double *absolute_scales, Seed seed) {
   work->errors.resize(count);
   for (std::size_t i = 0; i < count; ++i) work->errors[i] = adaptive->lanes[i].error;
   work->refine_upper.clear();
@@ -125,7 +125,8 @@ inline void finish_cumulative_lanes(
   if (!work->refine_upper.empty()) {
     adaptive_integrate_lane_batch(count, work->lower.data(), work->refine_upper.data(),
         evaluate, adaptive, &work->values,
-        kAdaptiveAbsoluteTolerance, kAdaptiveRelativeTolerance, absolute_scales);
+        kAdaptiveAbsoluteTolerance, kAdaptiveRelativeTolerance, absolute_scales, nullptr,
+        AdaptiveNoRefinement{}, seed);
     for (std::size_t i = 0; i < count; ++i) {
       if (work->refine_upper[i] > work->lower[i]) {
         (*out)[i] = work->values[i];

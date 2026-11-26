@@ -35,6 +35,7 @@ struct AdaptiveLaneWorkspace {
   std::vector<std::size_t> next_active;
   std::vector<AdaptiveLanePanel> parents;
   std::vector<AdaptiveLanePanel> panels;
+  std::vector<double> knots;
   std::vector<double> mapped_times;
   std::vector<std::size_t> mapped_lanes;
   std::vector<double> values;
@@ -148,8 +149,32 @@ struct AdaptiveNoRefinement {
   void operator()(AdaptiveLaneWorkspace *) const noexcept {}
 };
 
+// Split only the initial panels. Keep both tails and let the embedded rule
+// control subsequent refinement on each side of a concentrated density.
+template <typename Knots>
+inline void split_adaptive_panels(AdaptiveLaneWorkspace *work, Knots knots) {
+  auto &points = work->knots;
+  const auto count = work->panels.size();
+  for (std::size_t i = 0; i < count; ++i) {
+    const auto panel = work->panels[i];
+    points.clear();
+    knots(panel, points);
+    if (points.empty()) continue;
+    std::sort(points.begin(), points.end());
+    double lo = panel.lower;
+    for (const double point : points) {
+      if (point > lo && point < panel.upper) {
+        work->panels.push_back({panel.lane, lo, point});
+        lo = point;
+      }
+    }
+    work->panels[i].lower = lo;
+  }
+}
+
 template <std::size_t Order = 21U, std::size_t InitialPanels = 1U,
-          typename Evaluate, typename Refine = AdaptiveNoRefinement>
+          typename Evaluate, typename Refine = AdaptiveNoRefinement,
+          typename Seed = AdaptiveNoRefinement>
 inline void adaptive_integrate_lane_batch(
     const std::size_t lane_count,
     const double *lower,
@@ -161,7 +186,7 @@ inline void adaptive_integrate_lane_batch(
     const double relative_tolerance = kAdaptiveRelativeTolerance,
     const double *absolute_scales = nullptr,
     const double *absolute_divisors = nullptr,
-    Refine refine = {}) {
+    Refine refine = {}, Seed seed = {}) {
   const auto converged = [&](std::size_t lane) {
     const auto &state = workspace->lanes[lane];
     const double absolute = absolute_scales == nullptr ? absolute_tolerance
@@ -194,6 +219,7 @@ inline void adaptive_integrate_lane_batch(
     }
   }
 
+  seed(workspace);
   adaptive_evaluate_panels<Order>(evaluate, workspace);
   refine(workspace);
   for (const auto &panel : workspace->panels) {

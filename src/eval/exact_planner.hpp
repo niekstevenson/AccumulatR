@@ -38,6 +38,10 @@ inline ExactVariantPlan finish_exact_variant_plan(ExactVariantBuildState build,
   compile_source_product_execution_programs(&build);
   compile_source_node_programs(&build);
   compile_cumulative_integral_dependencies(&build);
+  for (semantic::Index i = 0; i < build.program.layout.n_leaves; ++i) {
+    if (static_cast<leaf::DistKind>(build.program.leaf_descriptors[i].dist_kind) == leaf::DistKind::Exgauss)
+      build.compiled_math.exgauss_time_sources.push_back(compile_source_product_kernel_program(&build, i, 0));
+  }
   compile_source_program_cache_slots(&build.compiled_math);
   finalize_compiled_math_time_slots(&build.compiled_math);
   validate_compiled_source_program_references(build.compiled_math);

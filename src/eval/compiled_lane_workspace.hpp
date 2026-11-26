@@ -21,13 +21,6 @@ inline semantic::Index compiled_frame_lane(
                           : lanes[position];
 }
 
-template <std::size_t ExpansionWidth>
-constexpr std::size_t exact_expanded_parent_lane_tile_size() noexcept {
-  static_assert(ExpansionWidth > 0U);
-  static_assert(ExpansionWidth <= kExactExpandedLaneTileSize);
-  return kExactExpandedLaneTileSize / ExpansionWidth;
-}
-
 class ExactLaneSourceState;
 
 struct CompiledIntegralEstimate {

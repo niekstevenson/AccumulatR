@@ -40,6 +40,7 @@ struct SourceLaneScratch {
   std::vector<double> weights;
   std::vector<std::uint8_t> terminal;
   std::vector<double> cdf_totals;
+  std::vector<double> knots;
   PreparedSourceLeafBatch leaf_batch;
   SourceLaneFill out;
   SourceLaneFill shifted;
@@ -98,7 +99,7 @@ inline void prepare_source_leaf_batch(
     if constexpr (Kind == leaf::DistKind::Exgauss) {
       out->normalizer()[i] = workspace->source_state().cached_normalizer(
           source_program.leaf_index, source_lane, [&] {
-            return exgauss_lower_survival(leaves.param(0, physical_row),
+            return exgauss_normalizer(leaves.param(0, physical_row),
                 leaves.param(1, physical_row), leaves.param(2, physical_row));
           });
     }
@@ -207,6 +208,36 @@ inline double source_program_support(
   return supports[source.pool_k - 1];
 }
 
+inline DensityWindow source_time_window(const CompiledMathProgram &program, semantic::Index id,
+    CompiledLaneWorkspace *work, const CompiledLaneFrame &frame, std::size_t lane) {
+  using Kind = CompiledMathSourceProductProgramKind;
+  const auto &source = program.source_programs[id];
+  if (source.kind == Kind::FixedTime) {
+    const double t = frame.time(source.fixed_time_id, lane);
+    return {t, t};
+  }
+  if (source.kind == Kind::PoolKOfN) {
+    DensityWindow bounds{std::numeric_limits<double>::infinity(), 0.0};
+    for (int i = 0; i < source.member_programs.size; ++i) {
+      const auto member = program.source_program_members[source.member_programs.offset + i];
+      const auto w = source_time_window(program, member, work, frame, lane);
+      bounds.lower = std::min(bounds.lower, w.lower);
+      bounds.upper = std::max(bounds.upper, w.upper);
+    }
+    return bounds;
+  }
+  if (source.leaf_index < 0 || static_cast<leaf::DistKind>(source.leaf_dist_kind) != leaf::DistKind::Exgauss)
+    return {};
+  const auto leaf = work->source_state().leaf_batch(source.leaf_index);
+  const int row = leaf.physical_row(work->source_lane(frame, lane));
+  const auto w = exgauss_time_window(leaf.onset(row) + leaf.t0(row),
+      leaf.param(0, row), leaf.param(1, row), leaf.param(2, row));
+  if (source.kind == Kind::LeafAbsolute) return w;
+  const auto onset = source_time_window(program, source.onset_source_program_id, work, frame, lane);
+  return {onset.lower + source.leaf_onset_lag + w.lower,
+          onset.upper + source.leaf_onset_lag + w.upper};
+}
+
 inline SourceLaneFill &evaluate_onset_source_program_lanes(
     const CompiledMathProgram &program,
     const CompiledMathSourceProductProgram &source_program,
@@ -246,55 +277,10 @@ inline SourceLaneFill &evaluate_onset_source_program_lanes(
         scratch.cdf_totals.end(),
         std::numeric_limits<double>::quiet_NaN());
   }
-  constexpr auto parent_tile =
-      exact_expanded_parent_lane_tile_size<
-          quadrature::kDefaultFiniteOrder>();
-  for (std::size_t parent_begin = 0U;
-       parent_begin < count;
-       parent_begin += parent_tile) {
-    const auto parent_end = std::min(count, parent_begin + parent_tile);
-    std::size_t child_count = 0U;
-    bool has_terminal = false;
-    for (std::size_t i = parent_begin; i < parent_end; ++i) {
-      const auto lane = static_cast<std::size_t>(compiled_frame_lane(lanes, i));
-      const auto source_lane = workspace->source_lane(frame, lane);
-      const auto leaf = workspace->source_state().leaf_batch(source_program.leaf_index);
-      const auto row = leaf.physical_row(source_lane);
-      const double upper = times[i] - source_program.leaf_onset_lag - leaf.onset(row) - leaf.t0(row);
-      const double lower = source_program_support(program, source_program.onset_source_program_id, workspace, frame, lane, source_workspace, depth + 1U);
-      if (!(upper > lower)) {
-        continue;
-      }
-      if (need_cdf) {
-        scratch.cdf_totals[i] = 0.0;
-      }
-      if (upper == std::numeric_limits<double>::infinity()) {
-        if (!need_cdf) continue;
-        has_terminal = true;
-        scratch.lanes[child_count] = compiled_frame_lane(lanes, i);
-        scratch.positions[child_count] = i;
-        scratch.times[child_count] = upper;
-        scratch.parent_times[child_count] = upper;
-        scratch.weights[child_count] = 1.0;
-        scratch.terminal[child_count++] = 1U;
-        continue;
-      }
-      const auto nodes = quadrature::map_rule_to_finite_interval<
-          quadrature::kDefaultFiniteOrder>(lower, upper);
-      for (std::size_t q = 0; q < quadrature::kDefaultFiniteOrder; ++q) {
-        scratch.lanes[child_count] = compiled_frame_lane(lanes, i);
-        scratch.positions[child_count] = i;
-        scratch.times[child_count] = nodes.nodes[q];
-        scratch.parent_times[child_count] = times[i];
-        scratch.weights[child_count] = nodes.weights[q];
-        scratch.terminal[child_count] = 0U;
-        ++child_count;
-      }
-    }
-    if (child_count == 0U) {
-      continue;
-    }
-
+  std::size_t child_count = 0;
+  bool has_terminal = false;
+  const auto flush = [&] {
+    if (!child_count) return;
     const auto &onset = evaluate_source_program_lanes(
         program,
         source_program.onset_source_program_id,
@@ -341,7 +327,64 @@ inline SourceLaneFill &evaluate_onset_source_program_lanes(
         scratch.cdf_totals[parent] += weight * scratch.shifted.cdf[child];
       }
     }
+    child_count = 0;
+    has_terminal = false;
+  };
+  constexpr auto order = quadrature::kDefaultFiniteOrder;
+  const auto leaf = workspace->source_state().leaf_batch(source_program.leaf_index);
+  for (std::size_t i = 0; i < count; ++i) {
+    const auto lane = static_cast<std::size_t>(compiled_frame_lane(lanes, i));
+    const auto source_lane = workspace->source_lane(frame, lane);
+    const auto row = leaf.physical_row(source_lane);
+    const double upper = times[i] - source_program.leaf_onset_lag - leaf.onset(row) - leaf.t0(row);
+    const double lower = source_program_support(program, source_program.onset_source_program_id, workspace, frame, lane, source_workspace, depth + 1U);
+    if (!(upper > lower)) {
+      continue;
+    }
+    if (need_cdf) {
+      scratch.cdf_totals[i] = 0.0;
+    }
+    if (upper == std::numeric_limits<double>::infinity()) {
+      if (!need_cdf) continue;
+      if (child_count == kExactExpandedLaneTileSize) flush();
+      has_terminal = true;
+      scratch.lanes[child_count] = compiled_frame_lane(lanes, i);
+      scratch.positions[child_count] = i;
+      scratch.times[child_count] = upper;
+      scratch.parent_times[child_count] = upper;
+      scratch.weights[child_count] = 1.0;
+      scratch.terminal[child_count++] = 1U;
+      continue;
+    }
+    auto &cuts = scratch.knots;
+    cuts.clear();
+    if (!program.exgauss_time_sources.empty()) {
+      source_time_window(program, source_program.onset_source_program_id,
+          workspace, frame, lane).add_knots(lower, upper, cuts);
+      if (static_cast<leaf::DistKind>(source_program.leaf_dist_kind) == leaf::DistKind::Exgauss) {
+        const auto w = exgauss_time_window(0.0, leaf.param(0, row), leaf.param(1, row), leaf.param(2, row));
+        DensityWindow{upper - w.upper, upper - w.lower, upper - w.shoulder}.add_knots(lower, upper, cuts);
+      }
+      std::sort(cuts.begin(), cuts.end());
+    }
+    cuts.push_back(upper);
+    double left = lower;
+    for (const double right : cuts) {
+      if (right <= left) continue;
+      if (child_count + order > kExactExpandedLaneTileSize) flush();
+      const auto nodes = quadrature::map_rule_to_finite_interval<order>(left, right);
+      for (std::size_t q = 0; q < order; ++q) {
+        scratch.lanes[child_count] = compiled_frame_lane(lanes, i);
+        scratch.positions[child_count] = i;
+        scratch.times[child_count] = nodes.nodes[q];
+        scratch.parent_times[child_count] = times[i];
+        scratch.weights[child_count] = nodes.weights[q];
+        scratch.terminal[child_count++] = 0U;
+      }
+      left = right;
+    }
   }
+  flush();
   for (std::size_t i = 0; i < count; ++i) {
     if (need_pdf) {
       scratch.out.pdf[i] = safe_density(scratch.out.pdf[i]);

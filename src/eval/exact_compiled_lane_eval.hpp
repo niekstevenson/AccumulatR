@@ -486,6 +486,17 @@ inline void evaluate_compiled_lane_integral_node(
     }
     scales = scratch.integral_scales.data();
   }
+  const auto seed = [&](AdaptiveLaneWorkspace *work) {
+    if (kernel.density_measure < 0) return;
+    const auto &source = program.source_programs[kernel.density_measure];
+    if (static_cast<leaf::DistKind>(source.leaf_dist_kind) != leaf::DistKind::Exgauss) return;
+
+    split_adaptive_panels(work, [&](const auto &panel, auto &points) {
+      const auto lane = compiled_frame_lane(lanes, panel.lane);
+      const auto window = source_time_window(program, kernel.density_measure, &executor->lanes, *parent, lane);
+      window.add_knots(panel.lower, panel.upper, points);
+    });
+  };
   if (has_infinite_upper) {
     const auto refine = [&](AdaptiveLaneWorkspace *work) {
       if (!measured) return;
@@ -524,11 +535,11 @@ inline void evaluate_compiled_lane_integral_node(
     adaptive_integrate_lane_batch(lane_count, scratch.integral_lower.data(),
         scratch.integral_upper.data(), evaluate, &scratch.adaptive, out,
         kAdaptiveAbsoluteTolerance, kAdaptiveRelativeTolerance, scales,
-        shared ? scratch.cumulative.absolute_divisors.data() : nullptr);
+        shared ? scratch.cumulative.absolute_divisors.data() : nullptr, AdaptiveNoRefinement{}, seed);
   }
   if (shared) {
     finish_cumulative_lanes(lane_count, evaluate, &scratch.adaptive,
-        &scratch.cumulative, out, absolute_scales);
+        &scratch.cumulative, out, absolute_scales, seed);
   }
   for (std::size_t request = 0; request < lane_count; ++request) {
     const auto lane = static_cast<std::size_t>(

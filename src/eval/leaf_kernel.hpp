@@ -1,7 +1,10 @@
 #pragma once
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <limits>
+#include <vector>
 
 namespace accumulatr::eval {
 namespace detail {
@@ -65,7 +68,23 @@ inline double finish_normal_cdf(const double prepared,
   return std::signbit(prepared) ? 1.0 - tail : tail;
 }
 
-inline double exgauss_lower_survival(
+// Both parts of P(N + Exp > t), with their common tail exponential divided out.
+// z is nonnegative here. The factors remain representable after S(0) underflows.
+struct ExgaussTail {
+  double normal, exponential;
+  double total() const { return normal + exponential; }
+};
+
+inline ExgaussTail scaled_exgauss_tail(double z, double ratio) {
+  const double w = z - ratio;
+  const double tail = normal_tail_factor(std::fabs(w));
+  if (w <= 0) return {normal_tail_factor(z), tail};
+  const double gaussian = std::exp(-0.5 * w * w);
+  return {normal_tail_factor(z) * gaussian, 1.0 - tail * gaussian};
+}
+
+// Cache the reciprocal of S(0). A negative value uses the scaled tail above.
+inline double exgauss_normalizer(
     const double mu, const double sigma, const double tau) noexcept {
   const double ratio = sigma / tau;
   const double z = -mu / sigma;
@@ -73,7 +92,38 @@ inline double exgauss_lower_survival(
   const double gaussian = std::exp(-0.5 * z * z);
   double tail = std::copysign(normal_tail_factor(std::fabs(w)), w > 0.0 ? -1.0 : 1.0) * gaussian;
   if (w > 0.0) tail += std::exp(ratio * (0.5 * ratio - z));
-  return finish_normal_cdf(prepare_normal_cdf(-z), gaussian) + tail;
+  const double survival = finish_normal_cdf(prepare_normal_cdf(-z), gaussian) + tail;
+  if (survival >= std::sqrt(std::numeric_limits<double>::min())) return 1.0 / survival;
+  return -1.0 / scaled_exgauss_tail(z, ratio).total();
+}
+
+// Bracket the concentrated part of N(mu,sigma) + Exp(tau) conditional on
+// positivity. Above zero the Gaussian excess has an exponential tail bound
+// with scale sigma^2/|mu| for negative mu. No probability is discarded.
+struct DensityWindow {
+  double lower = 0.0, upper = std::numeric_limits<double>::infinity();
+
+  double shoulder = std::numeric_limits<double>::quiet_NaN();
+
+  void add_knots(double lo, double hi, std::vector<double> &knots) const {
+    if (lower > lo && lower < hi) knots.push_back(lower);
+    if (upper > lo && upper < hi) knots.push_back(upper);
+    if (shoulder > lo && shoulder < hi) knots.push_back(shoulder);
+  }
+};
+
+inline DensityWindow exgauss_time_window(double onset, double mu,
+                                             double sigma, double tau) {
+  constexpr double log_tail = 28.324168296488494; // -log(1e-12 / 2)
+  const double normal_width = std::sqrt(2.0 * log_tail);
+  const double right = mu < 0.0
+      ? std::min(normal_width * sigma, log_tail * sigma * (sigma / -mu))
+      : mu + normal_width * sigma;
+  const double left = std::max(0.0, mu - normal_width * sigma);
+  DensityWindow window{onset + left, onset + right + log_tail * tau};
+  // A sharp Gaussian rise can precede a much broader exponential tail.
+  if (right - left < tau) window.shoulder = onset + right;
+  return window;
 }
 
 constexpr double kRdmAEpsilon = 1e-4;

@@ -218,74 +218,66 @@ inline void exact_finite_response_density_mapped_lanes(
   }
 }
 
-inline void exact_finite_response_probability_between_lanes(
+template <typename Density>
+inline void integrate_response_lanes(
     const ExactVariantPlan &plan,
     const ObservationLaneBatchView lanes,
     const double *lower,
     const double *upper,
-    ExactStepLaneWorkspace *exact_workspace,
+    const bool transform_infinite_tail,
+    Density density, ExactStepLaneWorkspace *exact_workspace,
     ExactIntervalLaneWorkspace *workspace,
     std::vector<double> *out) {
   workspace->lower.resize(lanes.size);
   workspace->upper.resize(lanes.size);
   bool has_infinite_upper = false;
   for (std::size_t lane = 0U; lane < lanes.size; ++lane) {
-    const double lo = std::isfinite(lower[lane])
-                          ? std::max(0.0, lower[lane])
-                          : 0.0;
-    if (upper[lane] == std::numeric_limits<double>::infinity() &&
+    const double lo = std::isfinite(lower[lane]) ? std::max(0.0, lower[lane])
+                                                 : 0.0;
+    if (transform_infinite_tail &&
+        upper[lane] == std::numeric_limits<double>::infinity() &&
         upper[lane] > lower[lane]) {
       has_infinite_upper = true;
       workspace->lower[lane] = 0.0;
       workspace->upper[lane] = 1.0;
-    } else if (std::isfinite(upper[lane]) && upper[lane] > lo) {
-      workspace->lower[lane] = lo;
-      workspace->upper[lane] = upper[lane];
     } else {
-      workspace->lower[lane] = 0.0;
-      workspace->upper[lane] = 0.0;
+      const double hi = upper[lane] == std::numeric_limits<double>::infinity()
+                            ? kExactResponseTimeLimit : upper[lane];
+      workspace->lower[lane] = lo;
+      workspace->upper[lane] = hi > lo ? hi : lo;
     }
   }
   if (!exact_has_single_unweighted_trigger_state(plan)) {
     exact_interval_trigger_weights(plan, lanes, workspace);
   }
-  const auto evaluate = [&](const double *integration_times,
+  const auto evaluate = [&](const double *times,
                             const std::size_t *source_lanes,
                             const std::size_t count,
                             double *values) {
-    const double *evaluation_times = integration_times;
+    const double *evaluation_times = times;
     if (has_infinite_upper) {
       workspace->mapped_times.resize(count);
       for (std::size_t position = 0U; position < count; ++position) {
         const auto source = source_lanes[position];
         if (upper[source] == std::numeric_limits<double>::infinity()) {
-          const double unit_time = integration_times[position];
-          const double remaining = 1.0 - unit_time;
+          const double remaining = 1.0 - times[position];
           const double origin = std::isfinite(lower[source])
                                     ? std::max(0.0, lower[source])
                                     : 0.0;
           workspace->mapped_times[position] =
-              origin + unit_time / remaining;
+              origin + times[position] / remaining;
         } else {
-          workspace->mapped_times[position] = integration_times[position];
+          workspace->mapped_times[position] = times[position];
         }
       }
       evaluation_times = workspace->mapped_times.data();
     }
-    exact_finite_response_density_mapped_lanes(
-        plan,
-        lanes,
-        evaluation_times,
-        source_lanes,
-        count,
-        exact_workspace,
-        workspace,
-        values);
+    density(evaluation_times, source_lanes, count, values);
     if (has_infinite_upper) {
       for (std::size_t position = 0U; position < count; ++position) {
         const auto source = source_lanes[position];
         if (upper[source] == std::numeric_limits<double>::infinity()) {
-          const double remaining = 1.0 - integration_times[position];
+          const double remaining = 1.0 - times[position];
           values[position] /= remaining * remaining;
         }
         if (!std::isfinite(values[position]) || values[position] <= 0.0) {
@@ -294,16 +286,51 @@ inline void exact_finite_response_probability_between_lanes(
       }
     }
   };
+  const auto seed = [&](AdaptiveLaneWorkspace *work) {
+    const auto &program = plan.compiled_math;
+    if (program.exgauss_time_sources.empty()) return;
+    auto &frame = exact_workspace->prepare_initial(lanes, nullptr);
+    split_adaptive_panels(work, [&](const auto &panel, auto &points) {
+      const auto i = panel.lane;
+      for (const auto id : program.exgauss_time_sources) {
+        auto window = source_time_window(program, id, &exact_workspace->executor.lanes, frame, i);
+        if (has_infinite_upper && upper[i] == std::numeric_limits<double>::infinity()) {
+          const double origin = std::max(0.0, lower[i]);
+          const auto map = [origin](double t) {
+            const double x = t - origin;
+            if (x <= 0.0) return 0.0;
+            return x > 1.0 ? 1.0 - 1.0 / (1.0 + x) : x / (1.0 + x);
+          };
+          window = {map(window.lower), map(window.upper), map(window.shoulder)};
+        }
+        window.add_knots(panel.lower, panel.upper, points);
+      }
+    });
+  };
   adaptive_integrate_lane_batch(
       lanes.size,
       workspace->lower.data(),
       workspace->upper.data(),
       evaluate,
       &workspace->adaptive,
-      out, 1e-8, 1e-6);
+      out, 1e-8, 1e-6, nullptr, nullptr, AdaptiveNoRefinement{}, seed);
   for (double &value : *out) {
     value = clamp_probability(value);
   }
+}
+
+inline void exact_finite_response_probability_between_lanes(
+    const ExactVariantPlan &plan,
+    const ObservationLaneBatchView lanes,
+    const double *lower,
+    const double *upper,
+    ExactStepLaneWorkspace *exact_workspace,
+    ExactIntervalLaneWorkspace *workspace,
+    std::vector<double> *out) {
+  const auto density = [&](const double *t, const std::size_t *indices, std::size_t n, double *v) {
+    exact_finite_response_density_mapped_lanes(plan, lanes, t, indices, n, exact_workspace, workspace, v);
+  };
+  integrate_response_lanes(plan, lanes, lower, upper, true, density, exact_workspace, workspace, out);
 }
 
 inline void exact_any_response_probability_between_lanes(
@@ -462,84 +489,10 @@ inline void exact_integrated_outcome_probability_between_lanes(
     out->assign(lanes.size, 0.0);
     return;
   }
-  workspace->lower.resize(lanes.size);
-  workspace->upper.resize(lanes.size);
-  bool has_infinite_upper = false;
-  for (std::size_t lane = 0U; lane < lanes.size; ++lane) {
-    const double lo = std::isfinite(lower[lane]) ? std::max(0.0, lower[lane])
-                                                 : 0.0;
-    if (transform_infinite_tail &&
-        upper[lane] == std::numeric_limits<double>::infinity() &&
-        upper[lane] > lower[lane]) {
-      has_infinite_upper = true;
-      workspace->lower[lane] = 0.0;
-      workspace->upper[lane] = 1.0;
-    } else {
-      const double hi = std::isfinite(upper[lane])
-                            ? upper[lane]
-                            : kExactResponseTimeLimit;
-      workspace->lower[lane] = lo;
-      workspace->upper[lane] = hi > lo ? hi : lo;
-    }
-  }
-  if (!exact_has_single_unweighted_trigger_state(plan)) {
-    exact_interval_trigger_weights(plan, lanes, workspace);
-  }
-  const auto evaluate = [&](const double *times,
-                            const std::size_t *source_lanes,
-                            const std::size_t count,
-                            double *values) {
-    const double *evaluation_times = times;
-    if (has_infinite_upper) {
-      workspace->mapped_times.resize(count);
-      for (std::size_t position = 0U; position < count; ++position) {
-        const auto source = source_lanes[position];
-        if (upper[source] == std::numeric_limits<double>::infinity()) {
-          const double remaining = 1.0 - times[position];
-          const double origin = std::isfinite(lower[source])
-                                    ? std::max(0.0, lower[source])
-                                    : 0.0;
-          workspace->mapped_times[position] =
-              origin + times[position] / remaining;
-        } else {
-          workspace->mapped_times[position] = times[position];
-        }
-      }
-      evaluation_times = workspace->mapped_times.data();
-    }
-    exact_weighted_outcome_density_mapped_lanes(
-        plan,
-        lanes,
-        terms,
-        evaluation_times,
-        source_lanes,
-        count,
-        exact_workspace,
-        workspace,
-        values);
-    if (has_infinite_upper) {
-      for (std::size_t position = 0U; position < count; ++position) {
-        const auto source = source_lanes[position];
-        if (upper[source] == std::numeric_limits<double>::infinity()) {
-          const double remaining = 1.0 - times[position];
-          values[position] /= remaining * remaining;
-        }
-        if (!std::isfinite(values[position]) || values[position] <= 0.0) {
-          values[position] = 0.0;
-        }
-      }
-    }
+  const auto density = [&](const double *t, const std::size_t *indices, std::size_t n, double *v) {
+    exact_weighted_outcome_density_mapped_lanes(plan, lanes, terms, t, indices, n, exact_workspace, workspace, v);
   };
-  adaptive_integrate_lane_batch(
-      lanes.size,
-      workspace->lower.data(),
-      workspace->upper.data(),
-      evaluate,
-      &workspace->adaptive,
-      out, 1e-8, 1e-6);
-  for (double &value : *out) {
-    value = clamp_probability(value);
-  }
+  integrate_response_lanes(plan, lanes, lower, upper, transform_infinite_tail, density, exact_workspace, workspace, out);
 }
 
 inline void exact_response_probability_between_lanes(

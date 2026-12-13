@@ -222,7 +222,7 @@ enum class CompiledMathTimeSlot : semantic::Index {
 };
 
 struct CompiledMathProgram {
-  std::vector<semantic::Index> exgauss_time_sources;
+  std::vector<semantic::Index> time_sources;
   // A source view binds shared completion events to integration or observation
   // times. Private ancestors remain inside their distribution kernels.
   std::vector<std::vector<std::pair<semantic::Index, semantic::Index>>>

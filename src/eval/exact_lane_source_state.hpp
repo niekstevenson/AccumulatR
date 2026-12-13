@@ -11,7 +11,6 @@
 #include "compiled_lane_workspace.hpp"
 #include "exact_planner.hpp"
 #include "leaf_kernel.hpp"
-#include "quadrature.hpp"
 #include "../leaf/dist_kind.hpp"
 
 namespace accumulatr::eval {
@@ -111,8 +110,11 @@ public:
         active_row_offsets_(row_offsets_.data()),
         active_shared_started_(shared_started_.data()) {}
 
+  double factor_floor() const noexcept { return factor_floor_; }
+
   void bind_matrix(const ParamMatrixView &matrix,
                    const std::size_t lane_count) noexcept {
+    factor_floor_ = matrix.factor_floor;
     base_ = matrix.base;
     onset_ = matrix.onset;
     nrow_ = matrix.nrow;
@@ -129,6 +131,7 @@ public:
   void bind_initial_batch(
       const ObservationLaneBatchView &lanes,
       const std::uint8_t *shared_started) noexcept {
+    factor_floor_ = lanes.matrix->factor_floor;
     base_ = lanes.matrix->base;
     onset_ = lanes.matrix->onset;
     nrow_ = lanes.matrix->nrow;
@@ -220,6 +223,7 @@ private:
 
   const ExactVariantPlan &plan_;
   std::size_t capacity_{0U};
+  double factor_floor_{0.0};
   const double *base_{nullptr};
   const double *onset_{nullptr};
   int nrow_{0};

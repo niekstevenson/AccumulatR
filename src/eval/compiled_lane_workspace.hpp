@@ -12,8 +12,6 @@
 namespace accumulatr::eval {
 namespace detail {
 
-inline constexpr std::size_t kExactExpandedLaneTileSize = 256U;
-
 inline semantic::Index compiled_frame_lane(
     const semantic::Index *lanes,
     const std::size_t position) noexcept {

@@ -828,6 +828,8 @@ inline void evaluate_observation_likelihood_trial_values_lanes(
         group, observation_lanes.view(parameter_matrix), nullptr);
   }
 
+  // Integrals use the model's actual distribution, including truncation denominators.
+  const ParamMatrixView distribution(parameter_matrix.base, parameter_matrix.nrow, parameter_matrix.onset);
   for (const auto &group : schedule.response_groups) {
     if (ok == nullptr && group.lanes.size() == group.entries.size()) {
       for (std::size_t begin = 0U;
@@ -837,7 +839,7 @@ inline void evaluate_observation_likelihood_trial_values_lanes(
             kExactLaneTileSize, group.entries.size() - begin);
         flush_response_group(
             group,
-            group.lanes.view(parameter_matrix, begin, lane_count),
+            group.lanes.view(distribution, begin, lane_count),
             group.lower.data() + begin,
             group.upper.data() + begin,
             group.entries.data() + begin);
@@ -869,7 +871,7 @@ inline void evaluate_observation_likelihood_trial_values_lanes(
         observation_lanes.materialize_physical_rows(leaf_count);
         flush_response_group(
             group,
-            observation_lanes.view(parameter_matrix),
+            observation_lanes.view(distribution),
             interval_lower.data(),
             interval_upper.data(),
             nullptr);
@@ -879,7 +881,7 @@ inline void evaluate_observation_likelihood_trial_values_lanes(
     observation_lanes.materialize_physical_rows(leaf_count);
     flush_response_group(
         group,
-        observation_lanes.view(parameter_matrix),
+        observation_lanes.view(distribution),
         interval_lower.data(),
         interval_upper.data(),
         nullptr);
@@ -906,7 +908,7 @@ inline void evaluate_observation_likelihood_trial_values_lanes(
         entries = &entry;
       }
       ranked_lanes.emplace_back(
-          parameter_matrix,
+          distribution,
           exact_leaf_row_offsets_by_variant[variant].data(),
           entry.row_offset,
           ExactTrialView{

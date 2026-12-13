@@ -30,6 +30,16 @@ inline const LikelihoodAPI &likelihood_api() {
   return *get();
 }
 
+// An independent race may floor each observed density and loser survival before
+// their product. The ordinary likelihood API owns and evaluates the returned plan.
+inline PreparedLikelihood *prepare_independent_race(SEXP context, SEXP data, int rows,
+                                                    int columns, double min_ll) {
+  using Prepare = PreparedLikelihood *(*)(SEXP, SEXP, int, int, double);
+  static const auto prepare = reinterpret_cast<Prepare>(
+      R_GetCCallable("AccumulatR", "prepare_independent_race"));
+  return prepare(context, data, rows, columns, min_ll);
+}
+
 // One-trial simulation with reusable storage. The caller owns R's RNGScope;
 // use independent processes, not worker threads, for parallel simulation.
 enum class SimulationDistribution { Lognormal = 0, Gamma = 1, Exgauss = 2, LBA = 3, RDM = 4 };

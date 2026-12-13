@@ -271,18 +271,19 @@ inline void evaluate_lba_leaf_group(
           kInverseSqrtTwoPi * exponentials[count + lane];
       const double pdf_z_max =
           kInverseSqrtTwoPi * exponentials[2U * count + lane];
+      // Use upper tails when both normal CDFs are near one.
+      const bool right_tail = xx > 0.0;
+      const double low = right_tail ? -factors[2U * count + lane] * exponentials[2U * count + lane] : cdf_z_max;
+      const double high = right_tail ? -factors[count + lane] * exponentials[count + lane] : cdf_z;
       if constexpr (need_pdf) {
-        base_pdf =
-            (v[i] * (cdf_z - cdf_z_max) +
-             sv[i] * (pdf_z_max - pdf_z)) /
-            (A[i] * denom);
+        const double mass = right_tail ? low - high : high - low;
+        base_pdf = (v[i] * mass + sv[i] * (pdf_z_max - pdf_z)) / (A[i] * denom);
       }
       if constexpr (need_cdf) {
+        const double normal_terms = right_tail ? cmz * high - xx * low
+                                               : A[i] + xx * low - cmz * high;
         base_cdf = clamp_probability(
-            (1.0 + (zs * (pdf_z_max - pdf_z) +
-                    xx * cdf_z_max - cmz * cdf_z) /
-                       A[i]) /
-            denom);
+            (zs * (pdf_z_max - pdf_z) + normal_terms) / (A[i] * denom));
       }
     } else {
       if constexpr (need_pdf) {
@@ -502,7 +503,7 @@ inline void evaluate_rdm_regular_group(
     const auto i = positions[lane];
     const double inv_s = 1.0 / s[i];
     const double l = rdm_clamp_drift(v[i] * inv_s);
-    const double a = std::max(kRdmAEpsilon, 0.5 * A[i] * inv_s);
+    const double a = 0.5 * A[i] * inv_s;
     const double k = B[i] * inv_s + a;
     const double sqt = std::sqrt(x[i]);
     const double inv_sqt = 1.0 / sqt;
@@ -540,7 +541,9 @@ inline void evaluate_rdm_regular_group(
     const double normal_a = finish_normal_cdf(factors[lane], exponentials[lane]);
     const double normal_b = finish_normal_cdf(
         factors[count + lane], exponentials[count + lane]);
-    const double normal_difference = normal_b - normal_a;
+    const double normal_difference = std::signbit(factors[lane])
+        ? factors[count + lane] * exponentials[count + lane] - factors[lane] * exponentials[lane]
+        : normal_b - normal_a;
     const double gaussian_difference = kInverseSqrtTwoPi *
         (exponentials[lane] - exponentials[count + lane]);
     double base_pdf = 0.0;

@@ -15,10 +15,11 @@ struct ParamMatrixView {
   const double *base{nullptr};
   const double *onset{nullptr};
   int nrow{0};
+  double factor_floor{0.0};
 
   ParamMatrixView(const double *values, const int rows,
-                  const double *onset_ = nullptr)
-      : base(values), onset(onset_), nrow(rows) {}
+                  const double *onset_ = nullptr, double floor = 0.0)
+      : base(values), onset(onset_), nrow(rows), factor_floor(floor) {}
 };
 
 struct ParamView {

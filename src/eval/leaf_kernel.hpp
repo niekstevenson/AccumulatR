@@ -4,7 +4,6 @@
 #include <cmath>
 #include <cstdint>
 #include <limits>
-#include <vector>
 
 namespace accumulatr::eval {
 namespace detail {
@@ -95,35 +94,6 @@ inline double exgauss_normalizer(
   const double survival = finish_normal_cdf(prepare_normal_cdf(-z), gaussian) + tail;
   if (survival >= std::sqrt(std::numeric_limits<double>::min())) return 1.0 / survival;
   return -1.0 / scaled_exgauss_tail(z, ratio).total();
-}
-
-// Bracket the concentrated part of N(mu,sigma) + Exp(tau) conditional on
-// positivity. Above zero the Gaussian excess has an exponential tail bound
-// with scale sigma^2/|mu| for negative mu. No probability is discarded.
-struct DensityWindow {
-  double lower = 0.0, upper = std::numeric_limits<double>::infinity();
-
-  double shoulder = std::numeric_limits<double>::quiet_NaN();
-
-  void add_knots(double lo, double hi, std::vector<double> &knots) const {
-    if (lower > lo && lower < hi) knots.push_back(lower);
-    if (upper > lo && upper < hi) knots.push_back(upper);
-    if (shoulder > lo && shoulder < hi) knots.push_back(shoulder);
-  }
-};
-
-inline DensityWindow exgauss_time_window(double onset, double mu,
-                                             double sigma, double tau) {
-  constexpr double log_tail = 28.324168296488494; // -log(1e-12 / 2)
-  const double normal_width = std::sqrt(2.0 * log_tail);
-  const double right = mu < 0.0
-      ? std::min(normal_width * sigma, log_tail * sigma * (sigma / -mu))
-      : mu + normal_width * sigma;
-  const double left = std::max(0.0, mu - normal_width * sigma);
-  DensityWindow window{onset + left, onset + right + log_tail * tau};
-  // A sharp Gaussian rise can precede a much broader exponential tail.
-  if (right - left < tau) window.shoulder = onset + right;
-  return window;
 }
 
 constexpr double kRdmAEpsilon = 1e-4;

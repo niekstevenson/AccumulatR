@@ -288,26 +288,16 @@ inline void integrate_response_lanes(
   };
   const auto seed = [&](AdaptiveLaneWorkspace *work) {
     const auto &program = plan.compiled_math;
-    if (program.exgauss_time_sources.empty()) return;
     auto &frame = exact_workspace->prepare_initial(lanes, nullptr);
     split_adaptive_panels(work, [&](const auto &panel, auto &points) {
       const auto i = panel.lane;
-      for (const auto id : program.exgauss_time_sources) {
-        auto window = source_time_window(program, id, &exact_workspace->executor.lanes, frame, i);
-        if (has_infinite_upper && upper[i] == std::numeric_limits<double>::infinity()) {
-          const double origin = std::max(0.0, lower[i]);
-          const auto map = [origin](double t) {
-            const double x = t - origin;
-            if (x <= 0.0) return 0.0;
-            return x > 1.0 ? 1.0 - 1.0 / (1.0 + x) : x / (1.0 + x);
-          };
-          window = {map(window.lower), map(window.upper), map(window.shoulder)};
-        }
-        window.add_knots(panel.lower, panel.upper, points);
-      }
+      const double origin = has_infinite_upper && upper[i] == std::numeric_limits<double>::infinity()
+          ? std::max(0.0, lower[i]) : -std::numeric_limits<double>::infinity();
+      for (const auto id : program.time_sources)
+        add_source_knots(program, id, &exact_workspace->executor.lanes, frame, i, panel, points, origin);
     });
   };
-  adaptive_integrate_lane_batch(
+  adaptive_integrate_lane_batch<21>(
       lanes.size,
       workspace->lower.data(),
       workspace->upper.data(),

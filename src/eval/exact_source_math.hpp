@@ -1,13 +1,55 @@
 #pragma once
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <limits>
 
+#include "exact_adaptive.hpp"
 #include "exact_lane_source_state.hpp"
 #include "leaf_kernel.hpp"
 
 namespace accumulatr::eval {
 namespace detail {
+
+// Suggested split points for quadrature only. Both tails are still integrated.
+inline DensityWindow leaf_time_window(const CompiledMathSourceProductProgram &source,
+    const ExactLaneLeafBatchView &leaf, int row, double origin) {
+  constexpr double log_tail = 28.324168296488494; // -log(1e-12 / 2)
+  const double z = std::sqrt(2.0 * log_tail);
+  const double a = leaf.param(0, row), b = leaf.param(1, row);
+  switch (static_cast<leaf::DistKind>(source.leaf_dist_kind)) {
+  case leaf::DistKind::Exgauss: {
+    // Separate the Gaussian rise from the exponential tail. For negative
+    // locations the positive Gaussian excess has scale sigma^2 / |mu|.
+    const double right = a < 0.0 ? std::min(z * b, log_tail * b * (b / -a)) : a + z * b;
+    return {origin + std::max(0.0, a - z * b),
+            origin + right + log_tail * leaf.param(2, row), origin + right};
+  }
+  case leaf::DistKind::Lognormal:
+    return {origin + std::exp(a - z * b), origin + std::exp(a + z * b)};
+  case leaf::DistKind::Gamma: {
+    // The density starts as x^(a-1). Only a < 1 is singular.
+    const double d = z * std::sqrt(a);
+    return {origin + std::max(a - d, 0.0) / b, origin + (a + d + log_tail) / b,
+            std::numeric_limits<double>::quiet_NaN(), a > 0.0 && a < 1.0 ? a : 1.0};
+  }
+  case leaf::DistKind::LBA: {
+    const double d = z * leaf.param(3, row);
+    if (a <= d) return {};
+    return {origin + b / (a + d), origin + (b + leaf.param(2, row)) / (a - d)};
+  }
+  case leaf::DistKind::RDM: {
+    // Solve v*t - distance = +/- z*s*sqrt(t) at the two start points.
+    const double v = std::max(std::fabs(a), kRdmLEpsilon * leaf.param(3, row));
+    const double d = z * leaf.param(3, row);
+    const double lo = 2 * b / (d + std::sqrt(d * d + 4 * v * b));
+    const double hi = (d + std::sqrt(d * d + 4 * v * (b + leaf.param(2, row)))) / (2 * v);
+    return {origin + lo * lo, origin + hi * hi};
+  }
+  }
+  return {};
+}
 
 struct ExactSourceFill {
   double pdf{0.0};

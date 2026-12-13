@@ -387,8 +387,8 @@ inline void evaluate_compiled_lane_integral_node(
       }
     }
   }
-  const bool measured = has_infinite_upper && kernel.density_measure >= 0;
-  if (measured) {
+  const bool measured = kernel.density_measure >= 0;
+  if (has_infinite_upper && measured) {
     // A monotone probability factor that is zero at its maximum makes the
     // entire integral zero, regardless of how narrow the PDF is.
     for (std::size_t begin = 0; begin < lane_count; begin += kAdaptiveNodeBatchSize) {
@@ -434,20 +434,21 @@ inline void evaluate_compiled_lane_integral_node(
     }
     auto &child = executor->lanes.integral_frame(integral_depth, child_count);
     child.copy_lanes_from(*parent, scratch.parents.data(), child_count);
-    child.set_time_plane(kernel.bind_time_id,
-        has_infinite_upper ? scratch.times.data() : times, child_count);
+    const auto *t = has_infinite_upper ? scratch.times.data() : times;
+    child.set_time_plane(kernel.bind_time_id, t, child_count);
     auto &child_values = scratch.child_values;
     if (measured) {
       evaluate_source_product_ops_lanes(plan, kernel.density_factors, executor, &child,
           nullptr, child_count, &child_values, (integral_depth + 1U) * 4U);
       const auto &density = evaluate_source_program_lanes(program, kernel.density_measure,
-          &executor->lanes, child, nullptr, scratch.times.data(), child_count,
+          &executor->lanes, child, nullptr, t, child_count,
           kLeafChannelPdf, &executor->sources, 0);
       scratch.density_values.resize(scratch.adaptive.values.size());
       const auto offset = values - scratch.adaptive.values.data();
       for (std::size_t i = 0; i < child_count; ++i) {
         const double v = 1.0 - times[i];
-        const double mass = density.pdf[i] / (scratch.infinite_integrals[requests[i]] ? v * v : 1.0);
+        const double mass = has_infinite_upper && scratch.infinite_integrals[requests[i]]
+            ? density.pdf[i] / (v * v) : density.pdf[i];
         scratch.density_values[offset + i] = mass;
         values[i] = mass * child_values[i];
       }
@@ -487,66 +488,76 @@ inline void evaluate_compiled_lane_integral_node(
     scales = scratch.integral_scales.data();
   }
   const auto seed = [&](AdaptiveLaneWorkspace *work) {
-    const bool window = kernel.density_measure >= 0 &&
-        static_cast<leaf::DistKind>(program.source_programs[kernel.density_measure].leaf_dist_kind) ==
-            leaf::DistKind::Exgauss;
-    if (!window && kernel.cumulative_times.empty()) return;
     split_adaptive_panels(work, [&](const auto &panel, auto &points) {
       const auto lane = compiled_frame_lane(lanes, panel.lane);
+      const double origin = has_infinite_upper && scratch.infinite_integrals[panel.lane]
+          ? scratch.integral_origins[panel.lane] : -std::numeric_limits<double>::infinity();
       // A time gate or a capped CDF can change branch at any free time.
       for (const auto time : kernel.cumulative_times) {
-        const double t = parent->time(time, lane);
+        const double t = integration_coordinate(parent->time(time, lane), origin);
         if (t > panel.lower && t < panel.upper) points.push_back(t);
       }
-      if (window) {
-        source_time_window(program, kernel.density_measure, &executor->lanes, *parent, lane)
-            .add_knots(panel.lower, panel.upper, points);
-      }
+      for (const auto i : kernel.cumulative_leaves)
+        add_source_knots(program, program.time_sources[i], &executor->lanes, *parent, lane,
+            panel, points, origin);
     });
   };
-  if (has_infinite_upper) {
-    const auto refine = [&](AdaptiveLaneWorkspace *work) {
-      if (!measured) return;
-      // The embedded rules can both miss a narrow PDF. Compare its quadrature
-      // mass with the CDF over each panel, using the same distribution interface.
-      const auto map_time = [&](double u, std::size_t request) {
-        return scratch.infinite_integrals[request]
-            ? scratch.integral_origins[request] + u / (1.0 - u) : u;
-      };
-      for (std::size_t begin = 0; begin < work->panels.size(); begin += kAdaptiveNodeBatchSize / 2) {
-        const auto count = std::min(kAdaptiveNodeBatchSize / 2, work->panels.size() - begin);
-        for (std::size_t i = 0; i < count; ++i) {
-          const auto &panel = work->panels[begin + i];
-          scratch.lanes[2*i] = scratch.lanes[2*i+1] = compiled_frame_lane(lanes, panel.lane);
-          scratch.times[2*i] = map_time(panel.lower, panel.lane);
-          scratch.times[2*i+1] = map_time(panel.upper, panel.lane);
-        }
-        const auto &bounds = evaluate_source_program_lanes(program, kernel.density_measure,
-            &executor->lanes, *parent, scratch.lanes.data(), scratch.times.data(), 2 * count,
-            kLeafChannelCdf | kLeafChannelSurvival, &executor->sources, 0);
-        for (std::size_t i = 0; i < count; ++i) {
-          auto &panel = work->panels[begin + i];
-          auto mass = panel;
-          adaptive_finish_panel<21>(&mass, scratch.density_values.data() + 21 * (begin + i));
-          const double exact = bounds.cdf[2*i] < 0.5
-              ? bounds.cdf[2*i+1] - bounds.cdf[2*i]
-              : bounds.survival[2*i] - bounds.survival[2*i+1];
-          panel.error = std::max(panel.error, std::fabs(mass.value - exact));
+  const double relative = has_infinite_upper
+      ? executor->terminal_relative_tolerance : kAdaptiveRelativeTolerance;
+  const auto refine = [&](AdaptiveLaneWorkspace *work, auto rule) {
+    if (!measured) return;
+    constexpr auto order = decltype(rule)::value;
+    // The embedded rules can both miss a narrow PDF. Compare its quadrature
+    // mass with the CDF over each panel, using the same distribution interface.
+    const auto map_time = [&](double u, std::size_t request) {
+      return has_infinite_upper && scratch.infinite_integrals[request]
+          ? scratch.integral_origins[request] + u / (1.0 - u) : u;
+    };
+    for (std::size_t begin = 0; begin < work->panels.size(); begin += kAdaptiveNodeBatchSize / 2) {
+      const auto count = std::min(kAdaptiveNodeBatchSize / 2, work->panels.size() - begin);
+      for (std::size_t i = 0; i < count; ++i) {
+        const auto &panel = work->panels[begin + i];
+        scratch.lanes[2*i] = scratch.lanes[2*i+1] = compiled_frame_lane(lanes, panel.lane);
+        scratch.times[2*i] = map_time(panel.lower, panel.lane);
+        scratch.times[2*i+1] = map_time(panel.upper, panel.lane);
+      }
+      const auto &bounds = evaluate_source_program_lanes(program, kernel.density_measure,
+          &executor->lanes, *parent, scratch.lanes.data(), scratch.times.data(), 2 * count,
+          kLeafChannelCdf | kLeafChannelSurvival, &executor->sources, 0);
+      for (std::size_t i = 0; i < count; ++i) {
+        auto &panel = work->panels[begin + i];
+        auto mass = panel;
+        adaptive_finish_panel<order>(&mass, scratch.density_values.data() + order * (begin + i));
+        const double exact = bounds.cdf[2*i] < 0.5
+            ? bounds.cdf[2*i+1] - bounds.cdf[2*i]
+            : bounds.survival[2*i] - bounds.survival[2*i+1];
+        // Preserve the known mass and integrate the conditional mean of
+        // the probability factors. Keep the correction in the error estimate.
+        const double error = std::fabs(mass.value - exact);
+        if (mass.value == 0.0) {
+          panel.error = std::max(panel.error, error);
+        } else if (exact * relative > std::numeric_limits<double>::epsilon()) {
+          // A difference of nearly equal CDFs can lose all relative precision.
+          const double mean = panel.value / mass.value;
+          panel.error = std::max(panel.error, mean * error);
+          panel.value = mean * exact;
         }
       }
-    };
+    }
+  };
+  if (has_infinite_upper) {
     adaptive_integrate_lane_batch<21, 2>(lane_count, scratch.integral_lower.data(),
         scratch.integral_upper.data(), evaluate, &scratch.adaptive, out,
-        kAdaptiveAbsoluteTolerance, executor->terminal_relative_tolerance, scales, nullptr, refine);
+        kAdaptiveAbsoluteTolerance, relative, scales, nullptr, refine, seed);
   } else {
     adaptive_integrate_lane_batch(lane_count, scratch.integral_lower.data(),
         scratch.integral_upper.data(), evaluate, &scratch.adaptive, out,
         kAdaptiveAbsoluteTolerance, kAdaptiveRelativeTolerance, scales,
-        shared ? scratch.cumulative.absolute_divisors.data() : nullptr, AdaptiveNoRefinement{}, seed);
+        shared ? scratch.cumulative.absolute_divisors.data() : nullptr, refine, seed);
   }
   if (shared) {
     finish_cumulative_lanes(lane_count, evaluate, &scratch.adaptive,
-        &scratch.cumulative, out, absolute_scales, seed);
+        &scratch.cumulative, out, absolute_scales, refine, seed);
   }
   for (std::size_t request = 0; request < lane_count; ++request) {
     const auto lane = static_cast<std::size_t>(

@@ -29,6 +29,7 @@ struct PreparedLikelihood {
   eval::detail::ObservationLikelihoodSchedule schedule;
   int parameter_rows, parameter_columns;
   double min_ll;
+  double factor_floor{0.0};
 };
 
 struct LikelihoodWorkspace {
@@ -130,6 +131,13 @@ void loglik_trials_context(
       out);
 }
 
+accumulatr::PreparedLikelihood *prepare_independent_race(SEXP context, SEXP data, int rows,
+                                                        int columns, double min_ll) {
+  auto plan = std::make_unique<accumulatr::PreparedLikelihood>(context, data, rows, columns, min_ll);
+  plan->factor_floor = std::exp(min_ll);
+  return plan.release();
+}
+
 const accumulatr::LikelihoodAPI *prepared_likelihood_api() {
   static const accumulatr::LikelihoodAPI api{
       [](SEXP context, SEXP data, int rows, int columns, double min_ll) {
@@ -145,7 +153,7 @@ const accumulatr::LikelihoodAPI *prepared_likelihood_api() {
          const int *ok, double *out) {
         const auto &ctx = likelihood->context;
         const accumulatr::eval::detail::ParamMatrixView parameters(
-            values, likelihood->parameter_rows, likelihood->schedule.onset);
+            values, likelihood->parameter_rows, likelihood->schedule.onset, likelihood->factor_floor);
         const accumulatr::eval::detail::TrustedParamMatrix weights(
             values, likelihood->parameter_rows, likelihood->parameter_columns,
             ctx.component_mixture.weight_param_count);
@@ -231,6 +239,8 @@ SEXP semantic_loglik_context_cpp(SEXP contextSEXP,
 // [[Rcpp::init]]
 void accumulatr_register_ccallables(DllInfo *dll) {
   (void)dll;
+  R_RegisterCCallable("AccumulatR", "prepare_independent_race",
+                      reinterpret_cast<DL_FUNC>(prepare_independent_race));
   R_RegisterCCallable(
       "AccumulatR", "likelihood_api",
       reinterpret_cast<DL_FUNC>(prepared_likelihood_api));

@@ -111,3 +111,34 @@ testthat::test_that("guarded kth releases preserve shared onsets and parallel ch
       data.frame(R = "M", rt = a, R2 = "N", rt2 = b))), expected, tolerance = 1e-7)
   }
 })
+
+testthat::test_that("a concentrated latent completion retains its probability mass", {
+  model <- race_spec() |>
+    add_accumulator("X", "exgauss") |>
+    add_accumulator("Y", "gamma") |>
+    add_accumulator("Z", "gamma") |>
+    add_outcome("R", all_of("Y", inhibit("X", by = "Z"))) |>
+    finalize_model()
+  t <- seq(.5, .9, length.out = 12)
+  pars <- c(mu = .26, sigma = .002104202, tau = .003690557, shape = 1, rate = .001, t0 = 0)
+  obs <- log_likelihood(make_context(model),
+    prepare_data(model, data.frame(trials = seq_along(t), R = "R", rt = t)),
+    build_param_matrix(model, pars, length(t)), sum = FALSE)
+  # Both tails beyond [0,t] are negligible. E[exp(-rate * X)] is analytic.
+  expected <- with(as.list(pars), log(rate) - rate * (t + mu) +
+    (rate * sigma)^2 / 2 - log1p(rate * tau))
+  testthat::expect_equal(as.numeric(obs), expected, tolerance = 1e-8)
+})
+
+testthat::test_that("summing independent gamma times preserves both endpoint singularities", {
+  model <- race_spec() |>
+    add_accumulator("X", "gamma") |>
+    add_accumulator("Y", "gamma", onset = after("X")) |>
+    add_outcome("Y", "Y") |>
+    finalize_model()
+  t <- c(.05, .3, 1)
+  data <- prepare_data(model, data.frame(trials = seq_along(t), R = "Y", rt = t))
+  pars <- build_param_matrix(model, c(shape = .1, rate = 1, t0 = 0), length(t))
+  testthat::expect_equal(as.numeric(log_likelihood(make_context(model), data, pars, sum = FALSE)),
+                        dgamma(t, .2, log = TRUE), tolerance = 1e-8)
+})

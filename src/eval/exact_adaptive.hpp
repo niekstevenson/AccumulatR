@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
+#include <limits>
+#include <type_traits>
 #include <vector>
 #include <boost/math/quadrature/gauss_kronrod.hpp>
 
@@ -11,8 +13,57 @@ namespace detail {
 
 inline constexpr std::size_t kAdaptiveNodeBatchSize = 512U;
 inline constexpr double kAdaptiveAbsoluteTolerance = 1e-12;
-inline constexpr double kAdaptiveRelativeTolerance = 1e-3;
+inline constexpr double kAdaptiveRelativeTolerance = 3e-4;
 inline constexpr std::size_t kAdaptiveMaximumEvaluations = 6000U;
+
+inline double integration_coordinate(double t, double origin) {
+  if (!std::isfinite(origin)) return t;
+  const double x = t - origin;
+  if (x <= 0.0) return 0.0;
+  return x > 1.0 ? 1.0 - 1.0 / (1.0 + x) : x / (1.0 + x);
+}
+
+struct IntegrationKnot {
+  double time;
+  double power;
+  IntegrationKnot(double t, double p = 1.0) : time(t), power(p) {}
+  bool operator<(const IntegrationKnot &other) const {
+    return time < other.time;
+  }
+};
+
+struct DensityWindow {
+  double lower = 0.0, upper = std::numeric_limits<double>::infinity();
+  double shoulder = std::numeric_limits<double>::quiet_NaN();
+  // A power below one indicates density growth of order (t - lower)^(power - 1).
+  double power = 1.0;
+
+  void shift(double delta) {
+    lower += delta;
+    upper += delta;
+    shoulder += delta;
+  }
+
+  void convolve(const DensityWindow &delay) {
+    lower += delay.lower;
+    upper += delay.upper;
+    shoulder = std::numeric_limits<double>::quiet_NaN();
+    power = std::min(1.0, power + delay.power);
+  }
+
+  void add_knots(double lo, double hi, std::vector<IntegrationKnot> &knots,
+                 double origin = -std::numeric_limits<double>::infinity()) const {
+    const double left = integration_coordinate(lower, origin);
+    const double right = integration_coordinate(upper, origin);
+    // Always split at a singular support boundary, even for a broad density.
+    if (power < 1 && lower >= origin && left >= lo && left < hi) knots.emplace_back(left, power);
+    if (right - left >= hi - lo && !std::isfinite(shoulder)) return;
+    if (power == 1 && left > lo && left < hi) knots.push_back(left);
+    if (right > lo && right < hi) knots.push_back(right);
+    const double turn = integration_coordinate(shoulder, origin);
+    if (turn > lo && turn < hi) knots.push_back(turn);
+  }
+};
 
 struct AdaptiveLanePanel {
   std::size_t lane{0U};
@@ -20,6 +71,7 @@ struct AdaptiveLanePanel {
   double upper{0.0};
   double value{0.0};
   double error{0.0};
+  double power{1.0};
 };
 
 struct AdaptiveLaneState {
@@ -35,7 +87,7 @@ struct AdaptiveLaneWorkspace {
   std::vector<std::size_t> next_active;
   std::vector<AdaptiveLanePanel> parents;
   std::vector<AdaptiveLanePanel> panels;
-  std::vector<double> knots;
+  std::vector<IntegrationKnot> knots;
   std::vector<double> mapped_times;
   std::vector<std::size_t> mapped_lanes;
   std::vector<double> values;
@@ -104,15 +156,36 @@ inline void adaptive_finish_panel(AdaptiveLanePanel *panel, const double *values
     kronrod += pair * kronrod_weights[half - node];
     if ((node & 1U) != 0U) gauss += pair * gauss_weights[(half - node) / 2U];
   }
+  if (panel->power < 1.0) {
+    // Fit c + d*x^(power-1) at each rule's first two nodes and integrate
+    // the power exactly. Smooth terms retain their constant weight.
+    const auto &nodes = boost::math::quadrature::gauss_kronrod<double, Order>::abscissa();
+    const double exponent = panel->power - 1.0;
+    double k = 0.0, g = 0.0;
+    for (std::size_t j = 1; j <= half; ++j) {
+      const double pair = std::expm1(exponent * std::log1p(-nodes[j])) +
+                          std::expm1(exponent * std::log1p(nodes[j]));
+      k += pair * kronrod_weights[j];
+      if ((half - j) % 2 == 1) g += pair * gauss_weights[j / 2];
+    }
+    const double exact = 2 * (std::expm1(exponent * std::log(2.0)) - exponent) / panel->power;
+    const auto adjust = [&](std::size_t start, std::size_t step, double sum) {
+      const double x = 1 - nodes[half - start], y = 1 - nodes[half - start - step];
+      const double delta = std::pow(y, exponent) * std::expm1(exponent * std::log(x / y));
+      return (exact - sum) * (values[2 * start] - values[2 * (start + step)]) / delta;
+    };
+    kronrod += adjust(0, 1, k);
+    gauss += adjust(1, 2, g);
+  }
   const double scale = std::fabs(0.5 * (panel->upper - panel->lower));
   kronrod *= scale;
   panel->value = kronrod;
   panel->error = std::fabs(kronrod - gauss * scale);
 }
 
-template <std::size_t Order, typename Evaluate>
+template <std::size_t Order, typename Evaluate, typename Refine>
 inline void adaptive_evaluate_panels(
-    Evaluate &evaluate,
+    Evaluate &evaluate, Refine &refine,
     AdaptiveLaneWorkspace *workspace) {
   const auto node_count =
       workspace->panels.size() * Order;
@@ -143,10 +216,12 @@ inline void adaptive_evaluate_panels(
         &workspace->panels[panel],
         workspace->values.data() + panel * Order);
   }
+  refine(workspace, std::integral_constant<std::size_t, Order>{});
 }
 
 struct AdaptiveNoRefinement {
-  void operator()(AdaptiveLaneWorkspace *) const noexcept {}
+  template <typename... Args>
+  void operator()(AdaptiveLaneWorkspace *, Args...) const noexcept {}
 };
 
 // Split only the initial panels. Keep both tails and let the embedded rule
@@ -162,17 +237,24 @@ inline void split_adaptive_panels(AdaptiveLaneWorkspace *work, Knots knots) {
     if (points.empty()) continue;
     std::sort(points.begin(), points.end());
     double lo = panel.lower;
-    for (const double point : points) {
-      if (point > lo && point < panel.upper) {
-        work->panels.push_back({panel.lane, lo, point});
-        lo = point;
+    double power = 1.0;
+    for (const auto &point : points) {
+      if (point.time < lo || point.time >= panel.upper) continue;
+      if (point.time > lo) {
+        work->panels.push_back({panel.lane, lo, point.time, 0, 0, power});
+        lo = point.time;
+        power = 1.0;
       }
+      power = std::min(power, point.power);
     }
     work->panels[i].lower = lo;
+    work->panels[i].power = power;
   }
 }
 
-template <std::size_t Order = 21U, std::size_t InitialPanels = 1U,
+// Finite latent times often share short intervals. Wider response intervals,
+// infinite tails and convolutions select a higher order at their call sites.
+template <std::size_t Order = 15U, std::size_t InitialPanels = 1U,
           typename Evaluate, typename Refine = AdaptiveNoRefinement,
           typename Seed = AdaptiveNoRefinement>
 inline void adaptive_integrate_lane_batch(
@@ -220,8 +302,7 @@ inline void adaptive_integrate_lane_batch(
   }
 
   seed(workspace);
-  adaptive_evaluate_panels<Order>(evaluate, workspace);
-  refine(workspace);
+  adaptive_evaluate_panels<Order>(evaluate, refine, workspace);
   for (const auto &panel : workspace->panels) {
     auto &state = workspace->lanes[panel.lane];
     state.value += panel.value;
@@ -252,13 +333,13 @@ inline void adaptive_integrate_lane_batch(
       workspace->panels[2U * position + 1U] = AdaptiveLanePanel{
           lane,
           parent.lower,
-          parent.upper - width,
+          parent.lower + width,
           0.0,
-          0.0};
+          0.0,
+          parent.power};
     }
 
-    adaptive_evaluate_panels<Order>(evaluate, workspace);
-    refine(workspace);
+    adaptive_evaluate_panels<Order>(evaluate, refine, workspace);
     workspace->next_active.clear();
     for (std::size_t position = 0U;
          position < active_count;

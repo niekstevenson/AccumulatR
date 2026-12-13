@@ -120,12 +120,44 @@ inline semantic::Index compile_expr(
   }
   case semantic::ExprKind::And:
   case semantic::ExprKind::Or: {
-    Rcpp::List args(expr["args"]);
-    node.children.reserve(args.size());
-    for (R_xlen_t i = 0; i < args.size(); ++i) {
-      node.children.push_back(
-          compile_expr(args[i], model, leaf_index, pool_index));
+    using semantic::ExprKind;
+    using semantic::Index;
+    std::vector<Index> absent;
+    // Flatten before lowering absence. A nested none_of() is tested at
+    // completion of the whole conjunction, an explicit inhibit() at its own.
+    const auto collect = [&](auto &&self, const Rcpp::List &args) -> void {
+      for (R_xlen_t i = 0; i < args.size(); ++i) {
+        const Rcpp::List child(args[i]);
+        const auto kind = expr_kind_from_string(as_string(child["kind"]));
+        if (kind == node.kind) {
+          self(self, Rcpp::List(child["args"]));
+        } else if (node.kind == ExprKind::And && kind == ExprKind::Not) {
+          absent.push_back(compile_expr(child["arg"], model, leaf_index, pool_index));
+        } else {
+          node.children.push_back(compile_expr(child, model, leaf_index, pool_index));
+        }
+      }
+    };
+    collect(collect, Rcpp::List(expr["args"]));
+    if (absent.empty()) {
+      if (node.children.size() == 1U) return node.children.front();
+      break;
     }
+    const auto combine = [&](ExprKind kind, std::vector<Index> children) {
+      if (children.size() == 1U) return children.front();
+      auto &group = model->expr_nodes.emplace_back();
+      group.kind = kind;
+      group.children = std::move(children);
+      return static_cast<Index>(model->expr_nodes.size() - 1);
+    };
+    if (node.children.empty()) {
+      node.kind = ExprKind::Not;
+      node.children.push_back(combine(ExprKind::Or, std::move(absent)));
+      break;
+    }
+    node.kind = ExprKind::Guard;
+    node.reference_child = combine(ExprKind::And, std::move(node.children));
+    node.blocker_child = combine(ExprKind::Or, std::move(absent));
     break;
   }
   case semantic::ExprKind::Not: {

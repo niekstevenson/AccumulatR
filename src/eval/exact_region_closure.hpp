@@ -97,9 +97,16 @@ inline ExactOrderRegionTimeClosure exact_order_region_build_time_closure(
   }
   const auto zero_time_id =
       static_cast<semantic::Index>(CompiledMathTimeSlot::Zero);
-  // Observations are nonnegative; latent completions may precede time zero.
+  // Every factor inherits the prepared rank order, even after partitioning.
+  // Earlier observations are -2, -3, ... and the last is Observed.
+  auto later = static_cast<semantic::Index>(CompiledMathTimeSlot::Observed);
   for (const auto time_id : closure.time_ids) {
-    if (time_id < -1 || time_id == static_cast<semantic::Index>(CompiledMathTimeSlot::Observed) ||
+    if (time_id < semantic::kInvalidIndex) {
+      exact_order_region_set_time_relation(&closure, time_id, later, true);
+      later = time_id;
+    }
+    if (time_id < semantic::kInvalidIndex ||
+        time_id == static_cast<semantic::Index>(CompiledMathTimeSlot::Observed) ||
         time_id == static_cast<semantic::Index>(CompiledMathTimeSlot::Infinity)) {
       exact_order_region_set_time_relation(&closure, zero_time_id, time_id, false);
     }
@@ -350,27 +357,12 @@ inline void exact_order_region_append_time_order(
 inline semantic::Index exact_order_region_exact_time_for_source(
     const ExactRegionCell &term,
     const semantic::Index source_id) {
-  for (const auto &exact : exact_region_exact_source_atoms(term)) {
-    if (exact.source_id == source_id) {
-      return exact.time_id;
+  for (const auto &atom : term.atoms) {
+    if (atom.kind == ExactRegionAtomKind::SourceExact && atom.lhs.id == source_id) {
+      return atom.rhs.id;
     }
   }
   return semantic::kInvalidIndex;
-}
-
-inline bool exact_order_region_contains_source_time(
-    const std::vector<ExactOrderRegionSourceTime> &items,
-    const semantic::Index source_id,
-    const semantic::Index time_id,
-    const bool inclusive) {
-  return std::any_of(
-      items.begin(),
-      items.end(),
-      [&](const ExactOrderRegionSourceTime &item) {
-        return item.source_id == source_id &&
-               item.time_id == time_id &&
-               item.inclusive == inclusive;
-      });
 }
 
 inline void exact_order_region_remove_source_bounds(
@@ -486,82 +478,44 @@ inline void exact_order_region_append_exact(
   exact_order_region_remove_source_bounds(term, source_id);
 }
 
+inline void exact_order_region_append_bound(
+    ExactRegionCell *term, ExactRegionAtomKind kind,
+    semantic::Index source_id, semantic::Index time_id, bool inclusive) {
+  using Kind = ExactRegionAtomKind;
+  if (term->impossible || source_id == semantic::kInvalidIndex ||
+      time_id == semantic::kInvalidIndex) return;
+  for (auto &atom : term->atoms) {
+    if (atom.lhs.kind != ExactRegionVarKind::SourceTime || atom.lhs.id != source_id) continue;
+    if (atom.kind == Kind::SourceExact) {
+      const auto release = atom.rhs.id;
+      const bool lower = kind == Kind::SourceLower;
+      exact_order_region_append_time_order(
+          term, lower ? time_id : release, lower ? release : time_id, !inclusive);
+      return;
+    }
+    if (atom.rhs.id != time_id) continue;
+    if (atom.kind == kind) {
+      atom.inclusive &= inclusive;
+      return;
+    }
+    if (!atom.inclusive || !inclusive) {
+      term->impossible = true;
+      return;
+    }
+  }
+  exact_region_append_atom(term, exact_region_source_atom(kind, source_id, time_id, inclusive));
+}
+
 inline void exact_order_region_append_lower(
-    ExactRegionCell *term,
-    const semantic::Index source_id,
-    const semantic::Index time_id,
-    const bool inclusive = false) {
-  if (term->impossible ||
-      source_id == semantic::kInvalidIndex ||
-      time_id == semantic::kInvalidIndex) {
-    return;
-  }
-  const auto exact_time =
-      exact_order_region_exact_time_for_source(*term, source_id);
-  if (exact_time != semantic::kInvalidIndex) {
-    if (exact_time == time_id && !inclusive) {
-      term->impossible = true;
-      return;
-    }
-    exact_order_region_append_time_order(
-        term, time_id, exact_time, !inclusive);
-    return;
-  }
-  const auto upper = exact_region_upper_source_atoms(*term);
-  for (const auto &bound : upper) {
-    if (bound.source_id == source_id && bound.time_id == time_id &&
-        (!bound.inclusive || !inclusive)) {
-      term->impossible = true;
-      return;
-    }
-  }
-  const auto lower = exact_region_lower_source_atoms(*term);
-  if (!exact_order_region_contains_source_time(
-          lower, source_id, time_id, inclusive)) {
-    exact_region_append_atom(
-        term,
-        exact_region_source_atom(
-            ExactRegionAtomKind::SourceLower, source_id, time_id, inclusive));
-  }
+    ExactRegionCell *term, semantic::Index source_id,
+    semantic::Index time_id, bool inclusive = false) {
+  exact_order_region_append_bound(term, ExactRegionAtomKind::SourceLower, source_id, time_id, inclusive);
 }
 
 inline void exact_order_region_append_upper(
-    ExactRegionCell *term,
-    const semantic::Index source_id,
-    const semantic::Index time_id,
-    const bool inclusive = false) {
-  if (term->impossible ||
-      source_id == semantic::kInvalidIndex ||
-      time_id == semantic::kInvalidIndex) {
-    return;
-  }
-  const auto exact_time =
-      exact_order_region_exact_time_for_source(*term, source_id);
-  if (exact_time != semantic::kInvalidIndex) {
-    if (exact_time == time_id && !inclusive) {
-      term->impossible = true;
-      return;
-    }
-    exact_order_region_append_time_order(
-        term, exact_time, time_id, !inclusive);
-    return;
-  }
-  const auto lower = exact_region_lower_source_atoms(*term);
-  for (const auto &bound : lower) {
-    if (bound.source_id == source_id && bound.time_id == time_id &&
-        (!bound.inclusive || !inclusive)) {
-      term->impossible = true;
-      return;
-    }
-  }
-  const auto upper = exact_region_upper_source_atoms(*term);
-  if (!exact_order_region_contains_source_time(
-          upper, source_id, time_id, inclusive)) {
-    exact_region_append_atom(
-        term,
-        exact_region_source_atom(
-            ExactRegionAtomKind::SourceUpper, source_id, time_id, inclusive));
-  }
+    ExactRegionCell *term, semantic::Index source_id,
+    semantic::Index time_id, bool inclusive = false) {
+  exact_order_region_append_bound(term, ExactRegionAtomKind::SourceUpper, source_id, time_id, inclusive);
 }
 
 inline void exact_order_region_append_expr_factor(
@@ -624,27 +578,20 @@ inline void exact_order_region_append_expr_factor(
     }
     return;
   }
-  for (const auto &factor : exact_region_expr_atoms(*term)) {
-    if (factor.expr_id == expr_id &&
-        factor.time_id == time_id &&
-        !factor.density) {
-      if (factor.before != before) {
-        term->impossible = true;
-        return;
-      }
-      if (factor.inclusive == inclusive) {
-        return;
-      }
-	    }
+  const auto kind = before ? ExactRegionAtomKind::ExprBefore : ExactRegionAtomKind::ExprNotBefore;
+  for (auto &atom : term->atoms) {
+    if (atom.lhs.kind != ExactRegionVarKind::ExprTime || atom.lhs.id != expr_id ||
+        atom.rhs.id != time_id) continue;
+    if (atom.kind == kind) {
+      atom.inclusive &= inclusive;
+      return;
+    }
+    if (!atom.inclusive || !inclusive) {
+      term->impossible = true;
+      return;
+    }
   }
-  exact_region_append_atom(
-      term,
-      exact_region_expr_atom(
-          before ? ExactRegionAtomKind::ExprBefore
-                 : ExactRegionAtomKind::ExprNotBefore,
-          expr_id,
-          time_id,
-          inclusive));
+  exact_region_append_atom(term, exact_region_expr_atom(kind, expr_id, time_id, inclusive));
 }
 
 inline void exact_order_region_replace_time(
@@ -793,24 +740,6 @@ inline bool exact_order_region_source_time_less(
     return lhs.time_id < rhs.time_id;
   }
   return lhs.inclusive < rhs.inclusive;
-}
-
-inline bool exact_order_region_expr_factor_less(
-    const ExactOrderRegionExprValueFactor &lhs,
-    const ExactOrderRegionExprValueFactor &rhs) noexcept {
-  if (lhs.expr_id != rhs.expr_id) {
-    return lhs.expr_id < rhs.expr_id;
-  }
-  if (lhs.time_id != rhs.time_id) {
-    return lhs.time_id < rhs.time_id;
-  }
-  if (lhs.before != rhs.before) {
-    return lhs.before < rhs.before;
-  }
-  if (lhs.inclusive != rhs.inclusive) {
-    return lhs.inclusive < rhs.inclusive;
-  }
-  return lhs.density < rhs.density;
 }
 
 inline bool exact_order_region_time_order_less(
@@ -1008,86 +937,39 @@ inline void exact_order_region_canonicalize_term(ExactRegionCell *term) {
     term->impossible = true;
     return;
   }
-  const auto remove_source_atom =
-      [&](const ExactRegionAtomKind kind,
-          const semantic::Index source_id,
-          const semantic::Index time_id) {
-        term->atoms.erase(
-            std::remove_if(
-                term->atoms.begin(),
-                term->atoms.end(),
-                [&](const ExactRegionAtom &atom) {
-                  return atom.kind == kind &&
-                         atom.lhs.kind == ExactRegionVarKind::SourceTime &&
-                         atom.lhs.id == source_id &&
-                         atom.rhs.kind == ExactRegionVarKind::Time &&
-                         atom.rhs.id == time_id;
-                }),
-            term->atoms.end());
+  // The strongest bound on a release subsumes weaker ones. Sort first
+  // so comparisons stay local to a single clock and inequality direction.
+  using Kind = ExactRegionAtomKind;
+  auto &atoms = term->atoms;
+  std::sort(atoms.begin(), atoms.end(), exact_region_atom_less);
+  std::vector<ExactRegionAtom> unique;
+  unique.reserve(atoms.size());
+  for (auto first = atoms.begin(); first != atoms.end();) {
+    auto last = first + 1;
+    while (last != atoms.end() && last->kind == first->kind &&
+           exact_region_var_equal(last->lhs, first->lhs)) ++last;
+    const bool lower = first->kind == Kind::SourceLower || first->kind == Kind::ExprNotBefore;
+    const bool upper = first->kind == Kind::SourceUpper || first->kind == Kind::ExprBefore;
+    const auto start = unique.size();
+    for (auto it = first; it != last; ++it) {
+      const auto stronger = [&](const auto &other) {
+        const auto time = it->rhs.id, alt = other.rhs.id;
+        if (time == alt) return false;
+        const auto order = exact_order_region_canonical_relation(
+            closure, lower ? time : alt, lower ? alt : time);
+        return order == 2U || (order == 1U && (it->inclusive || !other.inclusive));
       };
-
-  const auto lower_bounds = exact_region_lower_source_atoms(*term);
-  for (const auto &source : lower_bounds) {
-    bool dominated = false;
-    for (const auto &other : lower_bounds) {
-      if (source.source_id != other.source_id ||
-          source.time_id == other.time_id) {
-        continue;
-      }
-      const auto relation = exact_order_region_canonical_relation(
-          closure, source.time_id, other.time_id);
-      if (relation == 2U || (relation != 0U && (source.inclusive || !other.inclusive))) {
-        dominated = true;
-        break;
+      if ((lower || upper) && std::any_of(first, last, stronger)) continue;
+      if (unique.size() > start && exact_region_var_equal(unique.back().rhs, it->rhs)) {
+        unique.back().inclusive &= it->inclusive;
+        unique.back().strict |= it->strict;
+      } else {
+        unique.push_back(*it);
       }
     }
-    if (dominated) {
-      remove_source_atom(
-          ExactRegionAtomKind::SourceLower, source.source_id, source.time_id);
-    }
+    first = last;
   }
-  const auto upper_bounds = exact_region_upper_source_atoms(*term);
-  for (const auto &source : upper_bounds) {
-    bool dominated = false;
-    for (const auto &other : upper_bounds) {
-      if (source.source_id != other.source_id ||
-          source.time_id == other.time_id) {
-        continue;
-      }
-      const auto relation = exact_order_region_canonical_relation(
-          closure, other.time_id, source.time_id);
-      if (relation == 2U || (relation != 0U && (source.inclusive || !other.inclusive))) {
-        dominated = true;
-        break;
-      }
-    }
-    if (dominated) {
-      remove_source_atom(
-          ExactRegionAtomKind::SourceUpper, source.source_id, source.time_id);
-    }
-  }
-
-  std::sort(term->atoms.begin(), term->atoms.end(), exact_region_atom_less);
-  std::vector<ExactRegionAtom> unique_atoms;
-  unique_atoms.reserve(term->atoms.size());
-  for (const auto &atom : term->atoms) {
-    if (!unique_atoms.empty() &&
-        atom.kind == unique_atoms.back().kind &&
-        exact_region_var_equal(atom.lhs, unique_atoms.back().lhs) &&
-        exact_region_var_equal(atom.rhs, unique_atoms.back().rhs)) {
-      auto &back = unique_atoms.back();
-      if (atom.kind == ExactRegionAtomKind::SourceLower ||
-          atom.kind == ExactRegionAtomKind::SourceUpper) {
-        back.inclusive = back.inclusive && atom.inclusive;
-      } else if (atom.kind == ExactRegionAtomKind::TimeOrder) {
-        back.strict = back.strict || atom.strict;
-      }
-      continue;
-    }
-    unique_atoms.push_back(atom);
-  }
-
-  term->atoms = std::move(unique_atoms);
+  atoms = std::move(unique);
 }
 
 inline bool exact_order_region_remove_exact_source_time(

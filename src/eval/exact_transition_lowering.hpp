@@ -683,27 +683,29 @@ inline std::vector<ExactSymbolicTransitionScenario> build_expr_transition_scenar
   }
 
   if (kind == semantic::ExprKind::Guard) {
-    const auto ref = program.expr_ref_child[static_cast<std::size_t>(expr_idx)];
-    const auto blocker =
-        program.expr_blocker_child[static_cast<std::size_t>(expr_idx)];
-    const auto ref_scenarios = build_expr_transition_scenarios(plan, ref);
-    std::vector<ExactSymbolicTransitionScenario> out;
-    out.reserve(ref_scenarios.size());
-    for (const auto &ref_scenario : ref_scenarios) {
-      auto scenario = ref_scenario;
-      bool supported = append_tail_requirement(&scenario, plan, blocker);
-      if (supported && expr_is_simple_event(program, blocker)) {
-        supported = append_source_truth_constraints(
-            plan,
-            program.expr_source_ids[static_cast<std::size_t>(blocker)],
-            ExactRelation::After,
-            &scenario);
+    auto scenarios = build_expr_transition_scenarios(plan, program.expr_ref_child[expr_idx]);
+    // A blocker must finish strictly earlier. A tied release cannot block
+    // itself. For first_of(), every child must clear the same deadline.
+    const auto allowed = [&](auto &&self, ExactSymbolicTransitionScenario &scenario,
+                             semantic::Index blocker) -> bool {
+      const auto &kernel = plan.expr_kernels[blocker];
+      if (kernel.kind == semantic::ExprKind::Or) {
+        for (semantic::Index i = 0; i < kernel.children.size; ++i) {
+          if (!self(self, scenario, program.expr_args[kernel.children.offset + i])) return false;
+        }
+        return true;
       }
-      if (supported) {
-        out.push_back(std::move(scenario));
+      if (kernel.kind == semantic::ExprKind::Event) {
+        const auto source = kernel.event_source_id;
+        if (source == scenario.transition.release_source_id) return true;
+        if (!append_source_truth_constraints(plan, source, ExactRelation::After, &scenario)) return false;
       }
-    }
-    return out;
+      return append_tail_requirement(&scenario, plan, blocker);
+    };
+    scenarios.erase(std::remove_if(scenarios.begin(), scenarios.end(), [&](auto &scenario) {
+      return !allowed(allowed, scenario, program.expr_blocker_child[expr_idx]);
+    }), scenarios.end());
+    return scenarios;
   }
 
   throw std::runtime_error("unsupported exact outcome expression");

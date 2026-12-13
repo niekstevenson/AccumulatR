@@ -35,26 +35,6 @@ struct ExactSymbolicTransitionTime {
   ExactRelationTemplate relation_template;
 };
 
-struct ExactSymbolicTransitionRelation {
-  bool competitor_can_strictly_precede{false};
-  bool competitor_can_positively_coincide{false};
-};
-
-inline ExactSymbolicTransitionRelation exact_symbolic_transition_relation(
-    const ExactSymbolicTransitionTime &target,
-    const ExactSymbolicTransitionTime &competitor) {
-  const auto target_source_id = target.release_source_id;
-  const auto competitor_source_id = competitor.release_source_id;
-  if (target_source_id == semantic::kInvalidIndex ||
-      competitor_source_id == semantic::kInvalidIndex) {
-    return {};
-  }
-  if (target_source_id == competitor_source_id) {
-    return ExactSymbolicTransitionRelation{false, true};
-  }
-  return ExactSymbolicTransitionRelation{true, false};
-}
-
 struct ExactSymbolicTransitionScenario {
   ExactSymbolicTransitionTime transition;
   semantic::Index probability_root_id{semantic::kInvalidIndex};

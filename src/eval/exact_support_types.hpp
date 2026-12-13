@@ -35,6 +35,8 @@ struct ExactExprKernel {
   semantic::Index event_source_id{semantic::kInvalidIndex};
   semantic::Index guard_ref_expr_id{semantic::kInvalidIndex};
   semantic::Index guard_blocker_expr_id{semantic::kInvalidIndex};
+  bool monotone{true};
+  bool has_completion{true};
 };
 
 struct ExactSourceKernel {

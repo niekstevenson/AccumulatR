@@ -162,19 +162,28 @@ inline void compile_exact_expr_kernels(ExactVariantBuildState *plan) {
             program.expr_arg_offsets[pos + 1U] -
             program.expr_arg_offsets[pos])};
 
-    if (kernel.kind == semantic::ExprKind::Event) {
+    // Canonicalization interns children before their parents.
+    using semantic::ExprKind;
+    if (kernel.kind == ExprKind::Event) {
       kernel.event_source_id = program.expr_source_ids[pos];
-      continue;
+    } else if (kernel.kind == ExprKind::Not) {
+      kernel.monotone = kernel.has_completion = false;
+    } else if (kernel.kind == ExprKind::Guard) {
+      kernel.guard_ref_expr_id = program.expr_ref_child[pos];
+      kernel.guard_blocker_expr_id = program.expr_blocker_child[pos];
+      kernel.monotone = false;
+      kernel.has_completion = plan->expr_kernels[kernel.guard_ref_expr_id].has_completion &&
+                              plan->expr_kernels[kernel.guard_blocker_expr_id].has_completion;
+    } else {
+      for (semantic::Index j = 0; j < kernel.children.size; ++j) {
+        const auto &child = plan->expr_kernels[program.expr_args[kernel.children.offset + j]];
+        kernel.monotone &= child.monotone;
+        kernel.has_completion &= child.has_completion;
+      }
     }
-
-    if (kernel.kind != semantic::ExprKind::Guard) {
-      continue;
-    }
-
-    kernel.guard_ref_expr_id = program.expr_ref_child[pos];
-    kernel.guard_blocker_expr_id = program.expr_blocker_child[pos];
   }
 }
+
 inline void compile_shared_trigger_state_table(ExactVariantBuildState *plan) {
   struct TriggerStateBuilder {
     std::vector<ExactCompiledTriggerWeightTerm> weight_terms;

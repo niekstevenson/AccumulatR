@@ -487,14 +487,21 @@ inline void evaluate_compiled_lane_integral_node(
     scales = scratch.integral_scales.data();
   }
   const auto seed = [&](AdaptiveLaneWorkspace *work) {
-    if (kernel.density_measure < 0) return;
-    const auto &source = program.source_programs[kernel.density_measure];
-    if (static_cast<leaf::DistKind>(source.leaf_dist_kind) != leaf::DistKind::Exgauss) return;
-
+    const bool window = kernel.density_measure >= 0 &&
+        static_cast<leaf::DistKind>(program.source_programs[kernel.density_measure].leaf_dist_kind) ==
+            leaf::DistKind::Exgauss;
+    if (!window && kernel.cumulative_times.empty()) return;
     split_adaptive_panels(work, [&](const auto &panel, auto &points) {
       const auto lane = compiled_frame_lane(lanes, panel.lane);
-      const auto window = source_time_window(program, kernel.density_measure, &executor->lanes, *parent, lane);
-      window.add_knots(panel.lower, panel.upper, points);
+      // A time gate or a capped CDF can change branch at any free time.
+      for (const auto time : kernel.cumulative_times) {
+        const double t = parent->time(time, lane);
+        if (t > panel.lower && t < panel.upper) points.push_back(t);
+      }
+      if (window) {
+        source_time_window(program, kernel.density_measure, &executor->lanes, *parent, lane)
+            .add_knots(panel.lower, panel.upper, points);
+      }
     });
   };
   if (has_infinite_upper) {

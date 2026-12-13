@@ -115,9 +115,13 @@ private:
 
   semantic::Index canonical_guard(const semantic::Index expr_id) {
     const auto pos = static_cast<std::size_t>(expr_id);
-    return intern_guard(
-        canonicalize(input_.expr_ref_child[pos]),
-        canonicalize(input_.expr_blocker_child[pos]));
+    auto ref = canonicalize(input_.expr_ref_child[pos]);
+    auto blocker = canonicalize(input_.expr_blocker_child[pos]);
+    if (output_kind(ref) == semantic::ExprKind::Guard) {
+      blocker = make_disjunction({output_.expr_blocker_child[ref], blocker});
+      ref = output_.expr_ref_child[ref];
+    }
+    return ref == blocker ? ref : intern_guard(ref, blocker);
   }
 
   std::vector<semantic::Index> canonical_children(
@@ -232,6 +236,19 @@ private:
       const std::vector<semantic::Index> &branches) {
     if (branches.size() < 2U) {
       return semantic::kInvalidIndex;
+    }
+
+    // Blocking every route by the same event preserves the earliest
+    // unblocked completion and its readiness, including ties.
+    const auto blocker = output_.expr_blocker_child[branches.front()];
+    if (blocker != semantic::kInvalidIndex &&
+        std::all_of(branches.begin(), branches.end(), [&](auto id) {
+          return output_.expr_blocker_child[id] == blocker;
+        })) {
+      std::vector<semantic::Index> refs;
+      refs.reserve(branches.size());
+      for (const auto id : branches) refs.push_back(output_.expr_ref_child[id]);
+      return intern_guard(make_disjunction(std::move(refs)), blocker);
     }
 
     std::vector<std::vector<semantic::Index>> branch_conjuncts;

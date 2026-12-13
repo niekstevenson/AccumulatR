@@ -50,9 +50,16 @@ inline ExactVariantPlan compile_exact_observation(
   ExactOrderRegionBuilder builder;
   std::vector<std::vector<ExactOutcomeRegionBranch>> ranks;
   std::vector<bool> observed(build.outcomes.size(), false);
-  for (const auto code : codes) {
-    const auto target = build.outcome_index_by_code[code];
-    if (target != semantic::kInvalidIndex) observed[target] = true;
+  // At strictly increasing ranks, survival at the last applicable rank
+  // implies all earlier survival constraints on the same competitor.
+  std::vector<std::size_t> last(build.expr_kernels.size(), 0);
+  for (std::size_t rank = 0; rank < codes.size(); ++rank) {
+    const auto target = build.outcome_index_by_code[codes[rank]];
+    if (target == semantic::kInvalidIndex) continue;
+    observed[target] = true;
+    for (const auto &competitor : competitors[target].competitors) {
+      last[competitor.expr_root] = rank;
+    }
   }
   // An observed event rules out globally incompatible alternatives at every rank.
   // This removes redundant competitor histories before their regions are expanded.
@@ -84,14 +91,9 @@ inline ExactVariantPlan compile_exact_observation(
     ExactOutcomeRegionCompileContext context;
     context.scenarios = build.outcomes[target].scenarios;
     for (const auto &competitor : competitors[target].competitors) {
+      if (last[competitor.expr_root] != rank) continue;
       if (std::any_of(competitor.outcome_indices.begin(), competitor.outcome_indices.end(),
-              [&](semantic::Index index) { return used[index] || !possible[index]; })) continue;
-      const bool observed_later = !competitor.outcome_indices.empty() &&
-          std::all_of(competitor.outcome_indices.begin(), competitor.outcome_indices.end(),
-              [&](semantic::Index index) { return observed[index]; });
-      // Prepared ranks are strictly increasing. The later observation's own
-      // completion density already excludes this outcome from earlier ranks.
-      if (observed_later) continue;
+              [&](semantic::Index index) { return observed[index] || !possible[index]; })) continue;
       context.competitors.push_back(competitor);
     }
     auto &branches = ranks.emplace_back();
@@ -109,20 +111,11 @@ inline ExactVariantPlan compile_exact_observation(
     }
     used[target] = true;
   }
-  ExactOrderRegionExpr order = exact_order_region_one();
-  for (std::size_t rank = 1; rank < codes.size(); ++rank) {
-    exact_order_region_append_time_order(&order.terms.front(),
-        exact_observation_time(rank - 1U, codes.size()), exact_observation_time(rank, codes.size()), false);
-  }
-  const ExactProjectionRelationOps ops{
-      exact_order_region_factor_context_overlaps_expr,
-      exact_order_region_expr_relation_can_collapse,
-      exact_order_region_expand_relation_factor};
-  std::vector<const ExactOrderRegionExpr *> factors{&order};
+  std::vector<const ExactOrderRegionExpr *> factors;
   std::vector<semantic::Index> nodes;
   const auto combine = [&](auto &&self, std::size_t rank) -> void {
     if (rank == ranks.size()) {
-      ExactRegionFactorCompiler compiler(&build, builder, ops);
+      ExactRegionFactorCompiler compiler(&build, builder);
       for (const auto *factor : factors) compiler.append(*factor);
       nodes.push_back(compiler.compile());
       return;
@@ -141,6 +134,9 @@ inline ExactVariantPlan compile_exact_observation(
   auto slots = compile_observation_time_slots(&build.compiled_math, codes.size());
   auto result = finish_exact_variant_plan(std::move(build), model.geometry);
   result.joint_probability_root_id = root;
+  // Even an impossible sequence still receives all its observation times.
+  result.compiled_math.time_slot_count = std::max(
+      result.compiled_math.time_slot_count, *std::max_element(slots.begin(), slots.end()) + 1);
   result.observation_time_slots = std::move(slots);
   return result;
 }

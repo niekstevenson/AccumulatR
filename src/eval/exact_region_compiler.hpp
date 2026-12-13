@@ -9,66 +9,21 @@
 namespace accumulatr::eval {
 namespace detail {
 
-inline bool exact_order_region_expr_before(
-    const ExactVariantBuildState &plan,
-    const semantic::Index expr_id,
-    const semantic::Index time_id,
-    ExactOrderRegionBuilder *builder,
-    ExactOrderRegionExpr *out);
-
-inline bool exact_order_region_expr_not_before(
-    const ExactVariantBuildState &plan,
-    const semantic::Index expr_id,
-    const semantic::Index time_id,
-    ExactOrderRegionBuilder *builder,
-    ExactOrderRegionExpr *out);
-
-inline bool exact_order_region_expr_after(
-    const ExactVariantBuildState &plan,
-    const semantic::Index expr_id,
-    const semantic::Index time_id,
-    ExactOrderRegionBuilder *builder,
-    ExactOrderRegionExpr *out);
-
-inline bool exact_order_region_expr_before_or_at(
-    const ExactVariantBuildState &plan,
-    const semantic::Index expr_id,
-    const semantic::Index time_id,
-    ExactOrderRegionBuilder *builder,
-    ExactOrderRegionExpr *out);
-
-inline bool exact_order_region_expr_at_time(
-    const ExactVariantBuildState &plan,
-    const semantic::Index expr_id,
-    const semantic::Index time_id,
-    ExactOrderRegionBuilder *builder,
-    ExactOrderRegionExpr *out);
-
-inline bool exact_order_region_expr_satisfied_at_time(
+inline bool exact_order_region_expr_relation(
     const ExactVariantBuildState &plan,
     semantic::Index expr_id,
     semantic::Index time_id,
+    bool before,
+    bool inclusive,
     ExactOrderRegionBuilder *builder,
     ExactOrderRegionExpr *out);
 
-inline bool exact_order_region_expr_not_satisfied_at_time(
+inline bool exact_order_region_guard_relation(
     const ExactVariantBuildState &plan,
-    semantic::Index expr_id,
+    const ExactExprKernel &kernel,
     semantic::Index time_id,
-    ExactOrderRegionBuilder *builder,
-    ExactOrderRegionExpr *out);
-
-inline bool exact_order_region_expr_relation_can_collapse(
-    const ExactVariantBuildState &plan,
-    semantic::Index expr_id);
-
-inline bool exact_expr_completion_monotone(
-    const ExactVariantBuildState &plan,
-    semantic::Index expr_id);
-
-inline bool exact_order_region_expand_relation_factor(
-    const ExactVariantBuildState &plan,
-    const ExactOrderRegionExprValueFactor &factor,
+    bool before,
+    bool inclusive,
     ExactOrderRegionBuilder *builder,
     ExactOrderRegionExpr *out);
 
@@ -83,13 +38,6 @@ inline bool exact_order_region_truth_at_time(
     ExactOrderRegionBuilder *builder,
     ExactOrderRegionExpr *out,
     bool before_inclusive = true);
-
-inline bool exact_order_region_guard_before_or_at(
-    const ExactVariantBuildState &plan,
-    const ExactExprKernel &kernel,
-    semantic::Index time_id,
-    ExactOrderRegionBuilder *builder,
-    ExactOrderRegionExpr *out);
 
 inline bool exact_order_region_transition_requirements_fail_at_times(
     const ExactVariantBuildState &plan,
@@ -225,6 +173,35 @@ inline bool exact_order_region_expr_transition_before_or_at(
   return true;
 }
 
+inline bool exact_order_region_transition_not_before(
+    const ExactVariantBuildState &plan,
+    const ExactSymbolicTransitionTime &transition,
+    const semantic::Index time_id,
+    const bool inclusive,
+    ExactOrderRegionBuilder *builder,
+    ExactOrderRegionExpr *out) {
+  const auto source = transition.release_source_id;
+  if (source == semantic::kInvalidIndex) return false;
+
+  *out = exact_order_region_one();
+  exact_order_region_append_lower(&out->terms.front(), source, time_id, inclusive);
+  if (transition.readiness.empty() && transition.guards.empty()) return true;
+
+  // An earlier release also loses if its requirements failed at release.
+  const auto release = exact_order_region_new_time(builder);
+  ExactOrderRegionExpr failed;
+  if (!exact_order_region_transition_requirements_fail_at_times(
+          plan, transition, transition.guards, release, release, builder, &failed)) {
+    return false;
+  }
+  for (auto &term : failed.terms) {
+    exact_order_region_append_time_order(&term, release, time_id, inclusive);
+    exact_order_region_append_exact(&term, source, release);
+  }
+  *out = exact_order_region_union(*out, failed);
+  return true;
+}
+
 inline bool exact_order_region_expr_transition_not_before_or_after(
     const ExactVariantBuildState &plan,
     const semantic::Index expr_id,
@@ -233,50 +210,12 @@ inline bool exact_order_region_expr_transition_not_before_or_after(
     ExactOrderRegionBuilder *builder,
     ExactOrderRegionExpr *out) {
   ExactOrderRegionExpr combined = exact_order_region_one();
-  auto scenarios = build_expr_transition_scenarios(plan, expr_id);
-  for (const auto &scenario : scenarios) {
-    const auto release_source_id =
-        scenario.transition.release_source_id;
-    if (release_source_id == semantic::kInvalidIndex) {
+  for (const auto &scenario : build_expr_transition_scenarios(plan, expr_id)) {
+    ExactOrderRegionExpr scenario_not_before;
+    if (!exact_order_region_transition_not_before(
+            plan, scenario.transition, time_id, inclusive, builder, &scenario_not_before)) {
       return false;
     }
-
-    ExactOrderRegionExpr release_not_before = exact_order_region_one();
-    exact_order_region_append_lower(
-        &release_not_before.terms.back(),
-        release_source_id,
-        time_id,
-        inclusive);
-
-    const auto release_time_id = exact_order_region_new_time(builder);
-    ExactOrderRegionExpr release_before = exact_order_region_one();
-    exact_order_region_append_exact(
-        &release_before.terms.back(),
-        release_source_id,
-        release_time_id);
-    exact_order_region_append_time_order(
-        &release_before.terms.back(),
-        release_time_id,
-        time_id,
-        inclusive);
-
-    ExactOrderRegionExpr requirements_fail;
-    if (!exact_order_region_transition_requirements_fail_at_times(
-            plan,
-            scenario.transition,
-            scenario.transition.guards,
-            release_time_id,
-            release_time_id,
-            builder,
-            &requirements_fail)) {
-      return false;
-    }
-    ExactOrderRegionExpr scenario_not_before =
-        exact_order_region_union(
-            std::move(release_not_before),
-            exact_order_region_conjoin(
-                std::move(release_before),
-                std::move(requirements_fail)));
     combined =
         exact_order_region_conjoin(
             std::move(combined),
@@ -287,399 +226,126 @@ inline bool exact_order_region_expr_transition_not_before_or_after(
   return true;
 }
 
-inline bool exact_order_region_expr_satisfied_at_time(
-    const ExactVariantBuildState &plan,
-    const semantic::Index expr_id,
-    const semantic::Index time_id,
-    ExactOrderRegionBuilder *builder,
-    ExactOrderRegionExpr *out) {
-  if (expr_id == semantic::kInvalidIndex) {
-    return false;
-  }
-  const auto &program = plan.program;
-  const auto pos = static_cast<std::size_t>(expr_id);
-  const auto &kernel = plan.expr_kernels[pos];
-  switch (kernel.kind) {
-  case semantic::ExprKind::Impossible:
-    *out = exact_order_region_zero();
-    return true;
-  case semantic::ExprKind::TrueExpr:
-    *out = exact_order_region_one();
-    return true;
-  case semantic::ExprKind::Event: {
-    ExactOrderRegionExpr expr = exact_order_region_one();
-    exact_order_region_append_upper(
-        &expr.terms.back(), kernel.event_source_id, time_id, true);
-    *out = std::move(expr);
-    return true;
-  }
-  case semantic::ExprKind::Not: {
-    const auto child =
-        program.expr_args[static_cast<std::size_t>(kernel.children.offset)];
-    return exact_order_region_expr_not_before(
-        plan, child, time_id, builder, out);
-  }
-  case semantic::ExprKind::And: {
-    ExactOrderRegionExpr combined = exact_order_region_one();
-    for (semantic::Index i = 0; i < kernel.children.size; ++i) {
-      const auto child =
-          program.expr_args[
-              static_cast<std::size_t>(kernel.children.offset + i)];
-      ExactOrderRegionExpr child_satisfied;
-      if (!exact_order_region_expr_satisfied_at_time(
-              plan, child, time_id, builder, &child_satisfied)) {
-        return false;
-      }
-      combined = exact_order_region_conjoin(
-          std::move(combined), std::move(child_satisfied));
-    }
-    *out = std::move(combined);
-    return true;
-  }
-  case semantic::ExprKind::Or: {
-    ExactOrderRegionExpr combined = exact_order_region_zero();
-    for (semantic::Index i = 0; i < kernel.children.size; ++i) {
-      const auto child =
-          program.expr_args[
-              static_cast<std::size_t>(kernel.children.offset + i)];
-      ExactOrderRegionExpr child_satisfied;
-      if (!exact_order_region_expr_satisfied_at_time(
-              plan, child, time_id, builder, &child_satisfied)) {
-        return false;
-      }
-      combined = exact_order_region_union(
-          std::move(combined), std::move(child_satisfied));
-    }
-    *out = std::move(combined);
-    return true;
-  }
-  case semantic::ExprKind::Guard:
-    return exact_order_region_guard_before_or_at(
-        plan, kernel, time_id, builder, out);
-  }
-  return false;
-}
-
-inline bool exact_order_region_expr_not_satisfied_at_time(
-    const ExactVariantBuildState &plan,
-    const semantic::Index expr_id,
-    const semantic::Index time_id,
-    ExactOrderRegionBuilder *builder,
-    ExactOrderRegionExpr *out) {
-  ExactOrderRegionExpr satisfied;
-  if (!exact_order_region_expr_satisfied_at_time(
-          plan, expr_id, time_id, builder, &satisfied)) {
-    return false;
-  }
-  *out = exact_order_region_subtract_region(
-      exact_order_region_one(), satisfied);
-  return true;
-}
-
-inline bool exact_order_region_guard_allowed_at_time(
-    const ExactVariantBuildState &plan,
-    const ExactExprKernel &kernel,
-    const semantic::Index time_id,
-    ExactOrderRegionBuilder *builder,
-    ExactOrderRegionExpr *out) {
-  ExactOrderRegionExpr allowed;
-  if (!exact_order_region_expr_after(
-          plan,
-          kernel.guard_blocker_expr_id,
-          time_id,
-          builder,
-          &allowed)) {
-    return false;
-  }
-  *out = std::move(allowed);
-  return true;
-}
-
-inline bool exact_order_region_guard_before_or_at(
-    const ExactVariantBuildState &plan,
-    const ExactExprKernel &kernel,
-    const semantic::Index time_id,
-    ExactOrderRegionBuilder *builder,
-    ExactOrderRegionExpr *out) {
-  const auto ref_time_id = exact_order_region_new_time(builder);
-  ExactOrderRegionExpr ref_at_time;
-  if (!exact_order_region_expr_at_time(
-          plan, kernel.guard_ref_expr_id, ref_time_id, builder, &ref_at_time)) {
-    return false;
-  }
-  for (auto &term : ref_at_time.terms) {
-    exact_order_region_append_time_order(&term, ref_time_id, time_id, false);
-  }
-  ExactOrderRegionExpr allowed;
-  if (!exact_order_region_guard_allowed_at_time(
-          plan, kernel, ref_time_id, builder, &allowed)) {
-    return false;
-  }
-  *out =
-      exact_order_region_conjoin(
-          std::move(ref_at_time),
-          std::move(allowed));
-  return true;
-}
-
-inline bool exact_order_region_guard_blocked_at_time(
-    const ExactVariantBuildState &plan,
-    const ExactExprKernel &kernel,
-    const semantic::Index time_id,
-    ExactOrderRegionBuilder *builder,
-    ExactOrderRegionExpr *out) {
-  ExactOrderRegionExpr blocked;
-  if (!exact_order_region_expr_before_or_at(
-          plan,
-          kernel.guard_blocker_expr_id,
-          time_id,
-          builder,
-          &blocked)) {
-    return false;
-  }
-  *out = std::move(blocked);
-  return true;
-}
-
-inline bool exact_order_region_guard_before(
-    const ExactVariantBuildState &plan,
-    const ExactExprKernel &kernel,
-    const semantic::Index expr_id,
-    const semantic::Index time_id,
-    ExactOrderRegionBuilder *builder,
-    ExactOrderRegionExpr *out) {
-  (void)expr_id;
-  const auto ref_time_id = exact_order_region_new_time(builder);
-  ExactOrderRegionExpr ref_at_time;
-  if (!exact_order_region_expr_at_time(
-          plan, kernel.guard_ref_expr_id, ref_time_id, builder, &ref_at_time)) {
-    return false;
-  }
-  for (auto &term : ref_at_time.terms) {
-    exact_order_region_append_time_order(&term, ref_time_id, time_id);
-  }
-  ExactOrderRegionExpr allowed;
-  if (!exact_order_region_guard_allowed_at_time(
-          plan, kernel, ref_time_id, builder, &allowed)) {
-    return false;
-  }
-  *out =
-      exact_order_region_conjoin(
-          std::move(ref_at_time),
-          std::move(allowed));
-  return true;
-}
-
-inline bool exact_order_region_guard_not_before(
-    const ExactVariantBuildState &plan,
-    const ExactExprKernel &kernel,
-    const semantic::Index expr_id,
-    const semantic::Index time_id,
-    ExactOrderRegionBuilder *builder,
-    ExactOrderRegionExpr *out) {
-  (void)expr_id;
-  ExactOrderRegionExpr ref_not_before;
-  if (!exact_order_region_expr_not_before(
-          plan, kernel.guard_ref_expr_id, time_id, builder, &ref_not_before)) {
-    return false;
-  }
-
-  const auto ref_time_id = exact_order_region_new_time(builder);
-  ExactOrderRegionExpr ref_at_time;
-  if (!exact_order_region_expr_at_time(
-          plan, kernel.guard_ref_expr_id, ref_time_id, builder, &ref_at_time)) {
-    return false;
-  }
-  for (auto &term : ref_at_time.terms) {
-    exact_order_region_append_time_order(&term, ref_time_id, time_id);
-  }
-  ExactOrderRegionExpr blocked;
-  if (!exact_order_region_guard_blocked_at_time(
-          plan, kernel, ref_time_id, builder, &blocked)) {
-    return false;
-  }
-  *out =
-      exact_order_region_union(
-          std::move(ref_not_before),
-          exact_order_region_conjoin(
-              std::move(ref_at_time),
-              std::move(blocked)));
-  return true;
-}
-
-inline bool exact_order_region_guard_after(
-    const ExactVariantBuildState &plan,
-    const ExactExprKernel &kernel,
-    const semantic::Index time_id,
-    ExactOrderRegionBuilder *builder,
-    ExactOrderRegionExpr *out) {
-  ExactOrderRegionExpr ref_after;
-  if (!exact_order_region_expr_after(
-          plan, kernel.guard_ref_expr_id, time_id, builder, &ref_after)) {
-    return false;
-  }
-
-  const auto ref_time_id = exact_order_region_new_time(builder);
-  ExactOrderRegionExpr ref_at_time;
-  if (!exact_order_region_expr_at_time(
-          plan, kernel.guard_ref_expr_id, ref_time_id, builder, &ref_at_time)) {
-    return false;
-  }
-  for (auto &term : ref_at_time.terms) {
-    exact_order_region_append_time_order(&term, ref_time_id, time_id, false);
-  }
-  ExactOrderRegionExpr blocked;
-  if (!exact_order_region_guard_blocked_at_time(
-          plan, kernel, ref_time_id, builder, &blocked)) {
-    return false;
-  }
-  *out =
-      exact_order_region_union(
-          std::move(ref_after),
-          exact_order_region_conjoin(
-              std::move(ref_at_time),
-          std::move(blocked)));
-  return true;
-}
-
-inline bool exact_order_region_expr_relation_prefers_factor(
-    const ExactVariantBuildState &plan,
-    const semantic::Index expr_id) {
-  if (expr_id == semantic::kInvalidIndex ||
-      static_cast<std::size_t>(expr_id) >= plan.expr_kernels.size() ||
-      !exact_order_region_expr_relation_can_collapse(plan, expr_id)) {
-    return false;
-  }
-  const auto kind =
-      plan.expr_kernels[static_cast<std::size_t>(expr_id)].kind;
-  return kind == semantic::ExprKind::And ||
-         kind == semantic::ExprKind::Or ||
-         kind == semantic::ExprKind::Guard;
-}
-
-inline bool exact_order_region_try_expr_relation_factor(
+// Push the requested inequality down to the sources. In particular,
+// min(X) >= t and max(X) <= t are conjunctions, with no choice of winner.
+inline bool exact_order_region_monotone_relation(
     const ExactVariantBuildState &plan,
     const semantic::Index expr_id,
     const semantic::Index time_id,
     const bool before,
     const bool inclusive,
     ExactOrderRegionExpr *out) {
-  if (!exact_order_region_expr_relation_prefers_factor(plan, expr_id)) {
-    return false;
-  }
-  return exact_order_region_expr_relation_factor(
-      expr_id, time_id, before, inclusive, out);
-}
-
-inline bool exact_order_region_expr_after(
-    const ExactVariantBuildState &plan,
-    const semantic::Index expr_id,
-    const semantic::Index time_id,
-    ExactOrderRegionBuilder *builder,
-    ExactOrderRegionExpr *out) {
-  if (exact_order_region_try_expr_relation_factor(
-          plan, expr_id, time_id, false, false, out)) {
+  using semantic::ExprKind;
+  const auto &node = plan.expr_kernels[expr_id];
+  if (node.kind == ExprKind::Impossible || node.kind == ExprKind::TrueExpr) {
+    *out = (node.kind == ExprKind::TrueExpr) == before
+               ? exact_order_region_one() : exact_order_region_zero();
     return true;
   }
-  if (expr_id != semantic::kInvalidIndex &&
-      static_cast<std::size_t>(expr_id) < plan.expr_kernels.size()) {
-    const auto &kernel = plan.expr_kernels[static_cast<std::size_t>(expr_id)];
-    if (kernel.kind == semantic::ExprKind::Guard) {
-      return exact_order_region_guard_after(
-          plan, kernel, time_id, builder, out);
-    }
-  }
-  return exact_order_region_expr_transition_not_before_or_after(
-      plan, expr_id, time_id, false, builder, out);
-}
-
-inline bool exact_order_region_expr_before_or_at(
-    const ExactVariantBuildState &plan,
-    const semantic::Index expr_id,
-    const semantic::Index time_id,
-    ExactOrderRegionBuilder *builder,
-    ExactOrderRegionExpr *out) {
-  if (exact_order_region_try_expr_relation_factor(
-          plan, expr_id, time_id, true, true, out)) {
+  if (node.kind == ExprKind::Event) {
+    *out = exact_order_region_one();
+    const auto kind = before ? ExactRegionAtomKind::SourceUpper : ExactRegionAtomKind::SourceLower;
+    exact_region_append_atom(&out->terms.front(),
+        exact_region_source_atom(kind, node.event_source_id, time_id, inclusive));
     return true;
   }
-  if (expr_id != semantic::kInvalidIndex &&
-      static_cast<std::size_t>(expr_id) < plan.expr_kernels.size()) {
-    const auto &kernel = plan.expr_kernels[static_cast<std::size_t>(expr_id)];
-    if (kernel.kind == semantic::ExprKind::Guard) {
-      return exact_order_region_guard_before_or_at(
-          plan, kernel, time_id, builder, out);
-    }
+  const bool all = (node.kind == ExprKind::And) == before;
+  *out = all ? exact_order_region_one() : exact_order_region_zero();
+  for (semantic::Index i = 0; i < node.children.size; ++i) {
+    const auto child = plan.program.expr_args[node.children.offset + i];
+    ExactOrderRegionExpr part;
+    if (!exact_order_region_monotone_relation(
+            plan, child, time_id, before, inclusive, &part)) return false;
+    *out = all ? exact_order_region_conjoin(*out, part) : exact_order_region_union(*out, part);
   }
-  return exact_order_region_expr_transition_before_or_at(
-      plan, expr_id, time_id, true, builder, out);
-}
-
-inline bool exact_order_region_guard_at_time(
-    const ExactVariantBuildState &plan,
-    const ExactExprKernel &kernel,
-    const semantic::Index time_id,
-    ExactOrderRegionBuilder *builder,
-    ExactOrderRegionExpr *out) {
-  ExactOrderRegionExpr ref_at_time;
-  if (!exact_order_region_expr_at_time(
-          plan, kernel.guard_ref_expr_id, time_id, builder, &ref_at_time)) {
-    return false;
-  }
-  ExactOrderRegionExpr allowed;
-  if (!exact_order_region_guard_allowed_at_time(
-          plan, kernel, time_id, builder, &allowed)) {
-    return false;
-  }
-  *out =
-      exact_order_region_conjoin(
-          std::move(ref_at_time),
-          std::move(allowed));
   return true;
 }
 
-inline bool exact_order_region_expr_before(
+inline bool exact_order_region_expr_satisfied_at_time(
     const ExactVariantBuildState &plan,
     const semantic::Index expr_id,
     const semantic::Index time_id,
     ExactOrderRegionBuilder *builder,
     ExactOrderRegionExpr *out) {
-  if (exact_order_region_try_expr_relation_factor(
-          plan, expr_id, time_id, true, false, out)) {
-    return true;
+  using semantic::ExprKind;
+  if (expr_id == semantic::kInvalidIndex) return false;
+  if (plan.expr_kernels[expr_id].monotone) {
+    return exact_order_region_monotone_relation(plan, expr_id, time_id, true, true, out);
   }
-  if (expr_id != semantic::kInvalidIndex &&
-      static_cast<std::size_t>(expr_id) < plan.expr_kernels.size()) {
-    const auto &kernel = plan.expr_kernels[static_cast<std::size_t>(expr_id)];
-    if (kernel.kind == semantic::ExprKind::Guard) {
-      return exact_order_region_guard_before(
-          plan, kernel, expr_id, time_id, builder, out);
-    }
+  const auto &node = plan.expr_kernels[expr_id];
+  if (node.kind == ExprKind::Not) {
+    return exact_order_region_expr_relation(
+        plan, plan.program.expr_args[node.children.offset], time_id, false, true, builder, out);
   }
-  return exact_order_region_expr_transition_before_or_at(
-      plan, expr_id, time_id, false, builder, out);
+  if (node.kind == ExprKind::Guard) {
+    return exact_order_region_guard_relation(plan, node, time_id, true, true, builder, out);
+  }
+  if (node.kind == ExprKind::Or) {
+    // Partition overlapping routes by first completion before integrating a latent release.
+    return exact_order_region_expr_transition_before_or_at(
+        plan, expr_id, time_id, true, builder, out);
+  }
+  *out = exact_order_region_one();
+  for (semantic::Index i = 0; i < node.children.size; ++i) {
+    const auto child = plan.program.expr_args[node.children.offset + i];
+    ExactOrderRegionExpr part;
+    if (!exact_order_region_expr_satisfied_at_time(plan, child, time_id, builder, &part)) return false;
+    *out = exact_order_region_conjoin(*out, part);
+  }
+  return true;
 }
 
-inline bool exact_order_region_expr_not_before(
+// A guard succeeds at the reference time exactly when the blocker has
+// not finished earlier. Its complement also includes a late reference.
+inline bool exact_order_region_guard_relation(
+    const ExactVariantBuildState &plan,
+    const ExactExprKernel &kernel,
+    const semantic::Index time_id,
+    const bool before,
+    const bool inclusive,
+    ExactOrderRegionBuilder *builder,
+    ExactOrderRegionExpr *out) {
+  const auto ref = kernel.guard_ref_expr_id;
+  const auto blocker = kernel.guard_blocker_expr_id;
+  const auto release = exact_order_region_new_time(builder);
+  ExactOrderRegionExpr early, condition;
+  if (!exact_order_region_expr_at_time(plan, ref, release, builder, &early)) return false;
+  for (auto &term : early.terms) {
+    exact_order_region_append_time_order(&term, release, time_id, before != inclusive);
+  }
+  if (!exact_order_region_expr_relation(
+          plan, blocker, release, !before, before, builder, &condition)) return false;
+  *out = exact_order_region_conjoin(early, condition);
+  if (!before) {
+    ExactOrderRegionExpr late;
+    if (!exact_order_region_expr_relation(
+            plan, ref, time_id, false, inclusive, builder, &late)) return false;
+    *out = exact_order_region_union(late, *out);
+  }
+  return true;
+}
+
+inline bool exact_order_region_expr_relation(
     const ExactVariantBuildState &plan,
     const semantic::Index expr_id,
     const semantic::Index time_id,
+    const bool before,
+    const bool inclusive,
     ExactOrderRegionBuilder *builder,
     ExactOrderRegionExpr *out) {
-  if (exact_order_region_try_expr_relation_factor(
-          plan, expr_id, time_id, false, true, out)) {
-    return true;
+  if (expr_id == semantic::kInvalidIndex) return false;
+  const auto &kernel = plan.expr_kernels[expr_id];
+  if ((kernel.kind == semantic::ExprKind::And || kernel.kind == semantic::ExprKind::Or ||
+       kernel.kind == semantic::ExprKind::Guard) &&
+      kernel.has_completion) {
+    return exact_order_region_expr_relation_factor(expr_id, time_id, before, inclusive, out);
   }
-  if (expr_id != semantic::kInvalidIndex &&
-      static_cast<std::size_t>(expr_id) < plan.expr_kernels.size()) {
-    const auto &kernel = plan.expr_kernels[static_cast<std::size_t>(expr_id)];
-    if (kernel.kind == semantic::ExprKind::Guard) {
-      return exact_order_region_guard_not_before(
-          plan, kernel, expr_id, time_id, builder, out);
-    }
+  if (kernel.kind == semantic::ExprKind::Guard) {
+    return exact_order_region_guard_relation(plan, kernel, time_id, before, inclusive, builder, out);
   }
-  return exact_order_region_expr_transition_not_before_or_after(
-      plan, expr_id, time_id, true, builder, out);
+  const auto expand = before ? exact_order_region_expr_transition_before_or_at
+                             : exact_order_region_expr_transition_not_before_or_after;
+  return expand(plan, expr_id, time_id, inclusive, builder, out);
 }
 
 inline bool exact_order_region_expr_at_time(
@@ -688,16 +354,19 @@ inline bool exact_order_region_expr_at_time(
     const semantic::Index time_id,
     ExactOrderRegionBuilder *builder,
     ExactOrderRegionExpr *out) {
-  if (expr_id != semantic::kInvalidIndex &&
-      static_cast<std::size_t>(expr_id) < plan.expr_kernels.size()) {
-    const auto &kernel = plan.expr_kernels[static_cast<std::size_t>(expr_id)];
-    if (kernel.kind == semantic::ExprKind::Guard) {
-      return exact_order_region_guard_at_time(
-          plan, kernel, time_id, builder, out);
-    }
+  if (expr_id == semantic::kInvalidIndex) return false;
+  const auto &kernel = plan.expr_kernels[expr_id];
+  if (kernel.kind != semantic::ExprKind::Guard) {
+    return exact_order_region_expr_transition_at_time(plan, expr_id, time_id, builder, out);
   }
-  return exact_order_region_expr_transition_at_time(
-      plan, expr_id, time_id, builder, out);
+  ExactOrderRegionExpr release, allowed;
+  if (!exact_order_region_expr_at_time(plan, kernel.guard_ref_expr_id, time_id, builder, &release) ||
+      !exact_order_region_expr_relation(
+        plan, kernel.guard_blocker_expr_id, time_id, false, true, builder, &allowed)) {
+    return false;
+  }
+  *out = exact_order_region_conjoin(std::move(release), std::move(allowed));
+  return true;
 }
 
 inline bool exact_order_region_append_source_order_fact(
@@ -874,43 +543,34 @@ inline bool exact_order_region_readiness_transition_at_time(
   return true;
 }
 
+// A readiness requirement uses the requested tie policy. A blocker only
+// cancels a release if it finished strictly earlier. Negating a condition
+// reverses both the direction and the inclusion of its endpoint.
 inline bool exact_order_region_guard_at_time(
     const ExactVariantBuildState &plan,
     const ExactTransitionGuard &guard,
     const semantic::Index time_id,
     ExactOrderRegionBuilder *builder,
     ExactOrderRegionExpr *out,
-    const bool before_inclusive) {
-  ExactOrderRegionExpr region = exact_order_region_one();
-  if (guard.kind == ExactTransitionGuardKind::SourceBefore) {
-    exact_order_region_append_upper(
-        &region.terms.back(), guard.subject_id, time_id, before_inclusive);
-  } else if (guard.kind == ExactTransitionGuardKind::SourceAfter) {
-    exact_order_region_append_lower(
-        &region.terms.back(), guard.subject_id, time_id);
-  } else if (guard.kind == ExactTransitionGuardKind::ExprBefore) {
-    if (exact_order_region_expr_relation_can_collapse(
-            plan, guard.subject_id)) {
-      return exact_order_region_expr_relation_factor(
-          guard.subject_id, time_id, true, before_inclusive, out);
-    }
-    if (!before_inclusive) {
-      return exact_order_region_expr_before(
-          plan, guard.subject_id, time_id, builder, out);
-    }
-    return exact_order_region_expr_satisfied_at_time(
-        plan, guard.subject_id, time_id, builder, out);
-  } else if (guard.kind == ExactTransitionGuardKind::ExprAfter) {
-    if (exact_order_region_expr_relation_can_collapse(
-            plan, guard.subject_id)) {
-      return exact_order_region_expr_relation_factor(
-          guard.subject_id, time_id, false, true, out);
-    }
-    return exact_order_region_expr_after(
-        plan, guard.subject_id, time_id, builder, out);
+    const bool before_inclusive,
+    const bool negate = false) {
+  using Kind = ExactTransitionGuardKind;
+  const bool ready = guard.kind == Kind::SourceBefore || guard.kind == Kind::ExprBefore;
+  const bool before = ready != negate;
+  // Identical leaf releases were removed during transition lowering.
+  // Distinct continuous leaves cannot tie, but a pool can release at a member.
+  const bool can_tie = guard.kind != Kind::SourceAfter ||
+                       guard.subject_id >= plan.program.layout.n_leaves;
+  const bool inclusive = (ready ? before_inclusive : can_tie) != negate;
+  if (guard.kind == Kind::SourceBefore || guard.kind == Kind::SourceAfter) {
+    *out = exact_order_region_one();
+    const auto kind = before ? ExactRegionAtomKind::SourceUpper : ExactRegionAtomKind::SourceLower;
+    exact_region_append_atom(&out->terms.front(),
+        exact_region_source_atom(kind, guard.subject_id, time_id, inclusive));
+    return true;
   }
-  *out = std::move(region);
-  return true;
+  return exact_order_region_expr_relation(
+      plan, guard.subject_id, time_id, before, inclusive, builder, out);
 }
 
 inline bool exact_order_region_truth_at_time(
@@ -1060,9 +720,7 @@ inline bool exact_order_region_needs_target_readiness_time(
   }
   for (const auto &competitor : outcome_context.competitors) {
     for (const auto &scenario : competitor.scenarios) {
-      const auto relation =
-          exact_symbolic_transition_relation(transition, scenario.transition);
-      if (relation.competitor_can_positively_coincide) {
+      if (transition.release_source_id == scenario.transition.release_source_id) {
         return true;
       }
     }
@@ -1113,45 +771,6 @@ inline void exact_order_region_append_union(
   *dst = exact_order_region_union(*dst, src);
 }
 
-inline bool exact_order_region_guard_not_at_time(
-    const ExactVariantBuildState &plan,
-    const ExactTransitionGuard &guard,
-    const semantic::Index time_id,
-    ExactOrderRegionBuilder *builder,
-    ExactOrderRegionExpr *out,
-    const bool before_inclusive) {
-  ExactOrderRegionExpr failure = exact_order_region_one();
-  if (guard.kind == ExactTransitionGuardKind::SourceBefore) {
-    exact_order_region_append_lower(
-        &failure.terms.back(), guard.subject_id, time_id, !before_inclusive);
-  } else if (guard.kind == ExactTransitionGuardKind::SourceAfter) {
-    exact_order_region_append_upper(
-        &failure.terms.back(), guard.subject_id, time_id, true);
-  } else if (guard.kind == ExactTransitionGuardKind::ExprBefore) {
-    if (exact_order_region_expr_relation_can_collapse(
-            plan, guard.subject_id)) {
-      return exact_order_region_expr_relation_factor(
-          guard.subject_id, time_id, false, !before_inclusive, out);
-    }
-    if (!before_inclusive) {
-      return exact_order_region_expr_not_before(
-          plan, guard.subject_id, time_id, builder, out);
-    }
-    return exact_order_region_expr_not_satisfied_at_time(
-        plan, guard.subject_id, time_id, builder, out);
-  } else if (guard.kind == ExactTransitionGuardKind::ExprAfter) {
-    if (exact_order_region_expr_relation_can_collapse(
-            plan, guard.subject_id)) {
-      return exact_order_region_expr_relation_factor(
-          guard.subject_id, time_id, true, false, out);
-    }
-    return exact_order_region_expr_before_or_at(
-        plan, guard.subject_id, time_id, builder, out);
-  }
-  *out = std::move(failure);
-  return true;
-}
-
 inline bool exact_order_region_truth_not_at_time(
     const ExactVariantBuildState &plan,
     const ExactTransitionGuardSet &guards,
@@ -1162,8 +781,8 @@ inline bool exact_order_region_truth_not_at_time(
   ExactOrderRegionExpr combined = exact_order_region_zero();
   for (const auto &guard : guards.guards) {
     ExactOrderRegionExpr failure;
-    if (!exact_order_region_guard_not_at_time(
-            plan, guard, time_id, builder, &failure, before_inclusive)) {
+    if (!exact_order_region_guard_at_time(
+            plan, guard, time_id, builder, &failure, before_inclusive, true)) {
       return false;
     }
     exact_order_region_append_union(&combined, std::move(failure));
@@ -1242,10 +861,6 @@ inline bool exact_order_region_materialize_relation_factors(
     ExactOrderRegionExpr region,
     ExactOrderRegionBuilder *builder,
     ExactOrderRegionExpr *out) {
-  const ExactProjectionRelationOps ops{
-      nullptr,
-      nullptr,
-      exact_order_region_expand_relation_factor};
   region =
       exact_order_region_minimize_positive_union(
           exact_order_region_simplify(std::move(region)));
@@ -1262,7 +877,6 @@ inline bool exact_order_region_materialize_relation_factors(
                 plan,
                 term,
                 factor,
-                ops,
                 builder,
                 &materialized)) {
           continue;
@@ -1388,69 +1002,23 @@ inline bool exact_order_region_transition_coincident_precedence(
   return true;
 }
 
-inline bool exact_order_region_transition_precedence(
+inline bool exact_order_region_competitor_scenario_can_win_on_branch(
     const ExactVariantBuildState &plan,
     const ExactSymbolicTransitionTime &target,
     const ExactSymbolicTransitionTime &competitor,
-    const semantic::Index target_readiness_time_id,
-    const bool wins_readiness_ties,
-    ExactOrderRegionBuilder *builder,
-    ExactOrderRegionExpr *out) {
-  const auto relation =
-      exact_symbolic_transition_relation(target, competitor);
-  ExactOrderRegionExpr wins = exact_order_region_zero();
-  if (relation.competitor_can_strictly_precede) {
-    ExactOrderRegionExpr strict_wins;
-    if (!exact_order_region_transition_strict_precedence(
-            plan,
-            competitor,
-            builder,
-            &strict_wins)) {
-      return false;
-    }
-    wins = exact_order_region_union(std::move(wins), std::move(strict_wins));
-  }
-  if (relation.competitor_can_positively_coincide) {
-    ExactOrderRegionExpr coincident_wins;
-    if (!exact_order_region_transition_coincident_precedence(
-            plan,
-            target,
-            competitor,
-            target_readiness_time_id,
-            wins_readiness_ties,
-            builder,
-            &coincident_wins)) {
-      return false;
-    }
-    wins =
-        exact_order_region_union(
-            std::move(wins),
-            std::move(coincident_wins));
-  }
-  *out =
-      exact_order_region_minimize_positive_union(
-          exact_order_region_simplify(std::move(wins)));
-  return true;
-}
-
-inline bool exact_order_region_competitor_scenario_can_win_on_branch(
-    const ExactVariantBuildState &plan,
-    const ExactSymbolicTransitionScenario &target,
-    const ExactSymbolicTransitionScenario &competitor,
+    const bool coincident,
     const ExactOrderRegionExpr &target_branch,
     const semantic::Index target_readiness_time_id,
     const bool wins_readiness_ties,
     ExactOrderRegionBuilder builder,
     bool *can_win) {
   ExactOrderRegionExpr wins;
-  if (!exact_order_region_transition_precedence(
-          plan,
-          target.transition,
-          competitor.transition,
-          target_readiness_time_id,
-          wins_readiness_ties,
-          &builder,
-          &wins)) {
+  if (coincident) {
+    if (!exact_order_region_transition_coincident_precedence(
+            plan, target, competitor, target_readiness_time_id,
+            wins_readiness_ties, &builder, &wins)) return false;
+  } else if (!exact_order_region_transition_strict_precedence(
+                 plan, competitor, &builder, &wins)) {
     return false;
   }
   ExactOrderRegionExpr overlap =
@@ -1466,72 +1034,16 @@ inline bool exact_order_region_competitor_scenario_can_win_on_branch(
   return true;
 }
 
-inline bool exact_order_region_transition_no_strict_precedence(
-    const ExactVariantBuildState &plan,
-    const ExactSymbolicTransitionRelation &relation,
-    const ExactSymbolicTransitionTime &competitor,
-    ExactOrderRegionBuilder *builder,
-    ExactOrderRegionExpr *out) {
-  if (!relation.competitor_can_strictly_precede) {
-    *out = exact_order_region_one();
-    return true;
-  }
-  const auto observed_time_id =
-      static_cast<semantic::Index>(CompiledMathTimeSlot::Observed);
-  const auto competitor_source_id =
-      competitor.release_source_id;
-  ExactOrderRegionExpr release_not_before = exact_order_region_one();
-  exact_order_region_append_lower(
-      &release_not_before.terms.back(),
-      competitor_source_id,
-      observed_time_id,
-      true);
-
-  const auto competitor_time_id = exact_order_region_new_time(builder);
-  ExactOrderRegionExpr release_before = exact_order_region_one();
-  exact_order_region_append_exact(
-      &release_before.terms.back(),
-      competitor_source_id,
-      competitor_time_id);
-  exact_order_region_append_time_order(
-      &release_before.terms.back(), competitor_time_id, observed_time_id);
-
-  ExactOrderRegionExpr requirements_fail;
-  if (!exact_order_region_transition_requirements_fail_at_times(
-          plan,
-          competitor,
-          competitor.guards,
-          competitor_time_id,
-          competitor_time_id,
-          builder,
-          &requirements_fail)) {
-    return false;
-  }
-  for (auto &term : requirements_fail.terms) {
-    exact_order_region_append_time_order(
-        &term, competitor_time_id, observed_time_id);
-  }
-
-  *out = exact_order_region_union(
-      release_not_before,
-      exact_order_region_conjoin(
-          std::move(release_before),
-          std::move(requirements_fail)));
-  return true;
-}
-
 inline bool exact_order_region_transition_no_coincident_precedence(
     const ExactVariantBuildState &plan,
     const ExactSymbolicTransitionTime &target,
-    const ExactSymbolicTransitionRelation &relation,
     const ExactSymbolicTransitionTime &competitor,
     const semantic::Index target_readiness_time_id,
     const bool wins_readiness_ties,
     ExactOrderRegionBuilder *builder,
     ExactOrderRegionExpr *out) {
-  if (!relation.competitor_can_positively_coincide ||
-      (target.readiness.empty() &&
-       (!competitor.readiness.empty() || !wins_readiness_ties))) {
+  if (target.readiness.empty() &&
+      (!competitor.readiness.empty() || !wins_readiness_ties)) {
     *out = exact_order_region_one();
     return true;
   }
@@ -1556,112 +1068,6 @@ inline bool exact_order_region_transition_no_coincident_precedence(
       wins_readiness_ties);
 }
 
-inline bool exact_order_region_transition_not_before_target(
-    const ExactVariantBuildState &plan,
-    const ExactSymbolicTransitionTime &target,
-    const ExactSymbolicTransitionTime &competitor,
-    const semantic::Index target_readiness_time_id,
-    const bool wins_readiness_ties,
-    ExactOrderRegionBuilder *builder,
-    ExactOrderRegionExpr *out) {
-  const auto relation =
-      exact_symbolic_transition_relation(target, competitor);
-  ExactOrderRegionExpr no_strict_precedence;
-  if (!exact_order_region_transition_no_strict_precedence(
-          plan,
-          relation,
-          competitor,
-          builder,
-          &no_strict_precedence)) {
-    return false;
-  }
-  ExactOrderRegionExpr no_coincident_precedence;
-  if (!exact_order_region_transition_no_coincident_precedence(
-          plan,
-          target,
-          relation,
-          competitor,
-          target_readiness_time_id,
-          wins_readiness_ties,
-          builder,
-          &no_coincident_precedence)) {
-    return false;
-  }
-  *out = exact_order_region_conjoin(
-      no_strict_precedence, no_coincident_precedence);
-  return true;
-}
-
-inline bool exact_order_region_competitor_scenario_non_win(
-    const ExactVariantBuildState &plan,
-    const ExactSymbolicTransitionScenario &target,
-    const ExactSymbolicTransitionScenario &competitor,
-    const semantic::Index target_readiness_time_id,
-    const bool wins_readiness_ties,
-    ExactOrderRegionBuilder *builder,
-    ExactOrderRegionExpr *out) {
-  return exact_order_region_transition_not_before_target(
-      plan,
-      target.transition,
-      competitor.transition,
-      target_readiness_time_id,
-      wins_readiness_ties,
-      builder,
-      out);
-}
-
-inline bool exact_order_region_transition_support_overlaps_expr(
-    const ExactVariantBuildState &plan,
-    const ExactSymbolicTransitionTime &transition,
-    const semantic::Index expr_id) {
-  if (expr_id == semantic::kInvalidIndex ||
-      static_cast<std::size_t>(expr_id) >= plan.expr_supports.size()) {
-    return true;
-  }
-  const auto &expr_support =
-      plan.expr_supports[static_cast<std::size_t>(expr_id)];
-  const auto source_overlaps = [&](const semantic::Index source_id) {
-    return source_id != semantic::kInvalidIndex &&
-           supports_overlap(
-               planned_source_support_for_id(plan, source_id),
-               expr_support);
-  };
-  if (source_overlaps(transition.release_source_id)) {
-    return true;
-  }
-  const auto guard_overlaps =
-      [&](const ExactTransitionGuard &guard) {
-        if (guard.kind == ExactTransitionGuardKind::SourceBefore ||
-            guard.kind == ExactTransitionGuardKind::SourceAfter) {
-          return source_overlaps(guard.subject_id);
-        }
-        return expr_supports_overlap(plan, guard.subject_id, expr_id);
-      };
-  for (const auto &guard :
-       transition.readiness.guards) {
-    if (guard_overlaps(guard)) {
-      return true;
-    }
-  }
-  for (const auto &guard : transition.guards.guards) {
-    if (guard_overlaps(guard)) {
-      return true;
-    }
-  }
-  return false;
-}
-
-inline bool exact_order_region_competitor_can_factor(
-    const ExactVariantBuildState &plan,
-    const ExactSymbolicTransitionScenario &target,
-    const ExactCompetitorRegionPlan &competitor) {
-  return competitor.expr_root != semantic::kInvalidIndex &&
-         exact_order_region_expr_relation_can_collapse(
-             plan, competitor.expr_root) &&
-         !exact_order_region_transition_support_overlaps_expr(
-             plan, target.transition, competitor.expr_root);
-}
-
 inline bool exact_order_region_competitor_plan_non_win(
     const ExactVariantBuildState &plan,
     const ExactSymbolicTransitionScenario &target,
@@ -1670,245 +1076,40 @@ inline bool exact_order_region_competitor_plan_non_win(
     const semantic::Index target_readiness_time_id,
     ExactOrderRegionBuilder *builder,
     ExactOrderRegionExpr *out) {
-  if (exact_order_region_competitor_can_factor(
-          plan, target, competitor)) {
-    const auto observed_time_id =
-        static_cast<semantic::Index>(CompiledMathTimeSlot::Observed);
+  const auto observed = static_cast<semantic::Index>(CompiledMathTimeSlot::Observed);
+  // A distinct release only needs a survival constraint. Keep it symbolic
+  // until the planner knows which other factors share its sources.
+  const auto release = target.transition.release_source_id;
+  if (std::none_of(competitor.scenarios.begin(), competitor.scenarios.end(),
+          [&](const auto &other) { return other.transition.release_source_id == release; })) {
     return exact_order_region_expr_relation_factor(
-        competitor.expr_root,
-        observed_time_id,
-        false,
-        true,
-        out);
+        competitor.expr_root, observed, false, true, out);
   }
   ExactOrderRegionExpr non_win = exact_order_region_one();
   for (const auto &scenario : competitor.scenarios) {
-    bool can_win = true;
+    const auto &transition = scenario.transition;
+    const bool coincident = target.transition.release_source_id == transition.release_source_id;
+    bool can_win;
     if (!exact_order_region_competitor_scenario_can_win_on_branch(
-            plan,
-            target,
-            scenario,
-            target_branch,
-            target_readiness_time_id,
-            competitor.wins_readiness_ties,
-            *builder,
-            &can_win)) {
+            plan, target.transition, transition, coincident,
+            target_branch, target_readiness_time_id,
+            competitor.wins_readiness_ties, *builder, &can_win)) {
       return false;
     }
-    if (!can_win) {
-      continue;
-    }
-    ExactOrderRegionExpr scenario_non_win;
-    if (!exact_order_region_competitor_scenario_non_win(
-            plan,
-            target,
-            scenario,
-            target_readiness_time_id,
-            competitor.wins_readiness_ties,
-            builder,
-            &scenario_non_win)) {
+    if (!can_win) continue;
+
+    ExactOrderRegionExpr loss;
+    if (coincident) {
+      if (!exact_order_region_transition_no_coincident_precedence(
+              plan, target.transition, transition, target_readiness_time_id,
+              competitor.wins_readiness_ties, builder, &loss)) return false;
+    } else if (!exact_order_region_transition_not_before(
+                   plan, transition, observed, true, builder, &loss)) {
       return false;
     }
-    non_win = exact_order_region_conjoin(non_win, scenario_non_win);
+    non_win = exact_order_region_conjoin(non_win, loss);
   }
   *out = std::move(non_win);
-  return true;
-}
-
-inline bool exact_order_region_factor_context_overlaps_expr(
-    const ExactVariantBuildState &plan,
-    const ExactRegionCell &term,
-    const semantic::Index expr_id) {
-  if (expr_id == semantic::kInvalidIndex ||
-      static_cast<std::size_t>(expr_id) >= plan.expr_supports.size()) {
-    return false;
-  }
-  const auto &support = plan.expr_supports[static_cast<std::size_t>(expr_id)];
-  const auto source_overlaps =
-      [&](const ExactOrderRegionSourceTime &source) {
-        return source.source_id != semantic::kInvalidIndex &&
-               supports_overlap(
-                   support,
-                   planned_source_support_for_id(plan, source.source_id));
-      };
-  const auto exact_sources = exact_region_exact_source_atoms(term);
-  if (std::any_of(exact_sources.begin(), exact_sources.end(), source_overlaps)) {
-    return true;
-  }
-  const auto lower_sources = exact_region_lower_source_atoms(term);
-  if (std::any_of(lower_sources.begin(), lower_sources.end(), source_overlaps)) {
-    return true;
-  }
-  const auto upper_sources = exact_region_upper_source_atoms(term);
-  if (std::any_of(upper_sources.begin(), upper_sources.end(), source_overlaps)) {
-    return true;
-  }
-  std::size_t same_expr = 0;
-  for (const auto &factor : exact_region_expr_atoms(term)) {
-    if ((factor.expr_id == expr_id && ++same_expr > 1U) ||
-        (factor.expr_id != expr_id &&
-         expr_supports_overlap(plan, expr_id, factor.expr_id))) {
-      return true;
-    }
-  }
-  return false;
-}
-
-inline bool exact_order_region_expr_relation_can_collapse(
-    const ExactVariantBuildState &plan,
-    const semantic::Index expr_id) {
-  if (expr_id == semantic::kInvalidIndex ||
-      static_cast<std::size_t>(expr_id) >= plan.expr_kernels.size()) {
-    return false;
-  }
-  const auto &program = plan.program;
-  const auto &kernel = plan.expr_kernels[static_cast<std::size_t>(expr_id)];
-  switch (kernel.kind) {
-  case semantic::ExprKind::Impossible:
-  case semantic::ExprKind::TrueExpr:
-  case semantic::ExprKind::Event:
-    return true;
-  case semantic::ExprKind::Not:
-    return false;
-  case semantic::ExprKind::And:
-  case semantic::ExprKind::Or:
-    for (semantic::Index i = 0; i < kernel.children.size; ++i) {
-      const auto child =
-          program.expr_args[
-              static_cast<std::size_t>(kernel.children.offset + i)];
-      if (!exact_order_region_expr_relation_can_collapse(plan, child)) {
-        return false;
-      }
-    }
-    return true;
-  case semantic::ExprKind::Guard:
-    return exact_order_region_expr_relation_can_collapse(
-               plan, kernel.guard_ref_expr_id) &&
-           exact_order_region_expr_relation_can_collapse(
-               plan, kernel.guard_blocker_expr_id);
-  }
-  return false;
-}
-
-inline bool exact_expr_completion_monotone(
-    const ExactVariantBuildState &plan,
-    const semantic::Index expr_id) {
-  if (expr_id == semantic::kInvalidIndex ||
-      static_cast<std::size_t>(expr_id) >= plan.expr_kernels.size()) {
-    return false;
-  }
-  const auto &program = plan.program;
-  const auto &kernel = plan.expr_kernels[static_cast<std::size_t>(expr_id)];
-  switch (kernel.kind) {
-  case semantic::ExprKind::Impossible:
-  case semantic::ExprKind::TrueExpr:
-  case semantic::ExprKind::Event:
-    return true;
-  case semantic::ExprKind::And:
-  case semantic::ExprKind::Or:
-    for (semantic::Index i = 0; i < kernel.children.size; ++i) {
-      const auto child =
-          program.expr_args[
-              static_cast<std::size_t>(kernel.children.offset + i)];
-      if (!exact_expr_completion_monotone(plan, child)) {
-        return false;
-      }
-    }
-    return true;
-  case semantic::ExprKind::Guard:
-  case semantic::ExprKind::Not:
-    return false;
-  }
-  return false;
-}
-
-inline bool exact_order_region_monotone_expr_before_or_at(
-    const ExactVariantBuildState &plan,
-    const semantic::Index expr_id,
-    const semantic::Index time_id,
-    const bool inclusive,
-    ExactOrderRegionBuilder *builder,
-    ExactOrderRegionExpr *out) {
-  (void)builder;
-  if (expr_id == semantic::kInvalidIndex ||
-      static_cast<std::size_t>(expr_id) >= plan.expr_kernels.size()) {
-    return false;
-  }
-  const auto &program = plan.program;
-  const auto &kernel = plan.expr_kernels[static_cast<std::size_t>(expr_id)];
-  switch (kernel.kind) {
-  case semantic::ExprKind::Impossible:
-    *out = exact_order_region_zero();
-    return true;
-  case semantic::ExprKind::TrueExpr:
-    *out = exact_order_region_one();
-    return true;
-  case semantic::ExprKind::Event: {
-    ExactOrderRegionExpr expr = exact_order_region_one();
-    exact_order_region_append_upper(
-        &expr.terms.back(), kernel.event_source_id, time_id, inclusive);
-    *out = std::move(expr);
-    return true;
-  }
-  case semantic::ExprKind::And: {
-    ExactOrderRegionExpr combined = exact_order_region_one();
-    for (semantic::Index i = 0; i < kernel.children.size; ++i) {
-      const auto child =
-          program.expr_args[
-              static_cast<std::size_t>(kernel.children.offset + i)];
-      ExactOrderRegionExpr child_region;
-      if (!exact_order_region_monotone_expr_before_or_at(
-              plan, child, time_id, inclusive, builder, &child_region)) {
-        return false;
-      }
-      combined =
-          exact_order_region_conjoin(
-              std::move(combined), std::move(child_region));
-    }
-    *out = exact_order_region_minimize_positive_union(
-        exact_order_region_simplify(std::move(combined)));
-    return true;
-  }
-  case semantic::ExprKind::Or: {
-    ExactOrderRegionExpr combined = exact_order_region_zero();
-    for (semantic::Index i = 0; i < kernel.children.size; ++i) {
-      const auto child =
-          program.expr_args[
-              static_cast<std::size_t>(kernel.children.offset + i)];
-      ExactOrderRegionExpr child_region;
-      if (!exact_order_region_monotone_expr_before_or_at(
-              plan, child, time_id, inclusive, builder, &child_region)) {
-        return false;
-      }
-      combined =
-          exact_order_region_union(
-              std::move(combined), std::move(child_region));
-    }
-    *out = exact_order_region_minimize_positive_union(
-        exact_order_region_simplify(std::move(combined)));
-    return true;
-  }
-  case semantic::ExprKind::Guard:
-  case semantic::ExprKind::Not:
-    return false;
-  }
-  return false;
-}
-
-inline bool exact_order_region_monotone_expr_not_before_or_after(
-    const ExactVariantBuildState &plan,
-    const semantic::Index expr_id,
-    const semantic::Index time_id,
-    const bool inclusive,
-    ExactOrderRegionBuilder *builder,
-    ExactOrderRegionExpr *out) {
-  ExactOrderRegionExpr before;
-  if (!exact_order_region_monotone_expr_before_or_at(
-          plan, expr_id, time_id, !inclusive, builder, &before)) {
-    return false;
-  }
-  *out = exact_order_region_minimize_positive_union(
-      exact_order_region_subtract_region(exact_order_region_one(), before));
   return true;
 }
 
@@ -1920,59 +1121,18 @@ inline bool exact_order_region_expand_relation_factor(
   if (factor.density) {
     return false;
   }
-  if (exact_expr_completion_monotone(plan, factor.expr_id)) {
-    if (factor.before) {
-      return exact_order_region_monotone_expr_before_or_at(
-          plan,
-          factor.expr_id,
-          factor.time_id,
-          factor.inclusive,
-          builder,
-          out);
-    }
-    return exact_order_region_monotone_expr_not_before_or_after(
-        plan,
-        factor.expr_id,
-        factor.time_id,
-        factor.inclusive,
-        builder,
-        out);
+  if (plan.expr_kernels[factor.expr_id].monotone) {
+    return exact_order_region_monotone_relation(
+        plan, factor.expr_id, factor.time_id, factor.before, factor.inclusive, out);
   }
-  if (factor.expr_id != semantic::kInvalidIndex &&
-      static_cast<std::size_t>(factor.expr_id) < plan.expr_kernels.size()) {
-    const auto &kernel =
-        plan.expr_kernels[static_cast<std::size_t>(factor.expr_id)];
-    if (kernel.kind == semantic::ExprKind::Guard) {
-      if (factor.before && factor.inclusive) {
-        return exact_order_region_guard_before_or_at(
-            plan, kernel, factor.time_id, builder, out);
-      }
-      if (factor.before) {
-        return exact_order_region_guard_before(
-            plan, kernel, factor.expr_id, factor.time_id, builder, out);
-      }
-      if (factor.inclusive) {
-        return exact_order_region_guard_not_before(
-            plan, kernel, factor.expr_id, factor.time_id, builder, out);
-      }
-      return exact_order_region_guard_after(
-          plan, kernel, factor.time_id, builder, out);
-    }
+  const auto &kernel = plan.expr_kernels[factor.expr_id];
+  if (kernel.kind == semantic::ExprKind::Guard) {
+    return exact_order_region_guard_relation(
+        plan, kernel, factor.time_id, factor.before, factor.inclusive, builder, out);
   }
-  if (factor.before && factor.inclusive) {
-    return exact_order_region_expr_transition_before_or_at(
-        plan, factor.expr_id, factor.time_id, true, builder, out);
-  }
-  if (factor.before) {
-    return exact_order_region_expr_transition_before_or_at(
-        plan, factor.expr_id, factor.time_id, false, builder, out);
-  }
-  if (factor.inclusive) {
-    return exact_order_region_expr_transition_not_before_or_after(
-        plan, factor.expr_id, factor.time_id, true, builder, out);
-  }
-  return exact_order_region_expr_transition_not_before_or_after(
-      plan, factor.expr_id, factor.time_id, false, builder, out);
+  const auto expand = factor.before ? exact_order_region_expr_transition_before_or_at
+                                    : exact_order_region_expr_transition_not_before_or_after;
+  return expand(plan, factor.expr_id, factor.time_id, factor.inclusive, builder, out);
 }
 
 inline void exact_complexity_observe_region(
@@ -2015,13 +1175,11 @@ class ExactRegionFactorCompiler {
     ExactOrderRegionExpr region;
     std::vector<std::pair<ExactRegionVarKind, semantic::Index>> dependencies;
   };
-  using Refs = std::vector<std::size_t>;
 
 public:
   ExactRegionFactorCompiler(
-      ExactVariantBuildState *plan, ExactOrderRegionBuilder builder,
-      const ExactProjectionRelationOps &ops)
-      : plan_(plan), builder_(builder), ops_(ops) {}
+      ExactVariantBuildState *plan, ExactOrderRegionBuilder builder)
+      : plan_(plan), builder_(builder) {}
 
   void append(ExactOrderRegionExpr region) {
     Factor factor{std::move(region), {}};
@@ -2034,9 +1192,7 @@ public:
       }
       const auto &support = var.kind == ExactRegionVarKind::ExprTime
           ? plan_->expr_supports[var.id]
-          : (var.id < plan_->program.layout.n_leaves
-              ? plan_->leaf_supports[var.id]
-              : plan_->pool_supports[var.id - plan_->program.layout.n_leaves]);
+          : planned_source_support_for_id(*plan_, var.id);
       for (const auto leaf : support) {
         factor.dependencies.emplace_back(ExactRegionVarKind::SourceTime, leaf);
       }
@@ -2059,11 +1215,43 @@ public:
   }
 
   semantic::Index compile() {
-    Refs refs;
-    for (std::size_t i = 0; i < factors_.size(); ++i) {
-      refs.push_back(i);
+    // Partition once, before expanding any outcomes. Observed times are
+    // fixed inputs, so only shared sources and latent times connect factors.
+    const auto n = factors_.size();
+    std::vector<std::size_t> parent(n);
+    const auto find = [&](std::size_t i) {
+      while (parent[i] != i) {
+        parent[i] = parent[parent[i]];
+        i = parent[i];
+      }
+      return i;
+    };
+    std::map<std::pair<ExactRegionVarKind, semantic::Index>, std::size_t> owners;
+    for (std::size_t i = 0; i < n; ++i) {
+      parent[i] = i;
+      for (const auto &dependency : factors_[i].dependencies) {
+        const auto [owner, inserted] = owners.emplace(dependency, i);
+        if (!inserted) parent[find(i)] = find(owner->second);
+      }
     }
-    return compile(refs);
+    std::vector<ExactOrderRegionExpr> components(n);
+    for (std::size_t i = 0; i < n; ++i) {
+      auto &component = components[find(i)];
+      const auto &factor = factors_[i].region;
+      if (factor.terms.empty()) return compiled_math_constant(&plan_->compiled_math, 0.0);
+      if (component.terms.empty()) {
+        component = std::move(factors_[i].region);
+      } else {
+        component = exact_order_region_conjoin(component, factor);
+        if (component.terms.empty()) return compiled_math_constant(&plan_->compiled_math, 0.0);
+      }
+    }
+    std::vector<semantic::Index> nodes;
+    for (auto &component : components) {
+      if (!component.terms.empty()) nodes.push_back(project(std::move(component)));
+    }
+    return compiled_math_algebra_node(
+        &plan_->compiled_math, CompiledMathNodeKind::Product, std::move(nodes));
   }
 
 private:
@@ -2074,7 +1262,7 @@ private:
     for (const auto &term : region.terms) {
       ExactProjectionPlanPtr projection;
       if (!exact_projection_plan_cell_memoized(
-              *plan_, term, {}, {}, &ops_, builder_, &projection)) {
+              *plan_, term, {}, {}, builder_, &projection)) {
         throw std::runtime_error("conditional region projection failed");
       }
       builder_ = projection->builder_after;
@@ -2087,7 +1275,7 @@ private:
     for (const auto &term : projected.terms) {
       semantic::Index root;
       if (!exact_order_region_lower_term_root(
-              plan_, term, 0, &builder_, &ops_, &root)) {
+              plan_, term, 0, &builder_, &root)) {
         throw std::runtime_error("conditional region lowering failed");
       }
       nodes.push_back(compiled_math_root_node_id(plan_->compiled_math, root));
@@ -2097,51 +1285,8 @@ private:
         std::move(nodes));
   }
 
-  semantic::Index compile(const Refs &refs) {
-    auto &math = plan_->compiled_math;
-    if (refs.empty()) return compiled_math_constant(&math, 1.0);
-
-    // Partition by random-source support AND free latent times. A fixed
-    // observation time does not couple random variables.
-    std::vector<std::size_t> parent(refs.size());
-    for (std::size_t i = 0; i < parent.size(); ++i) parent[i] = i;
-    const auto find = [&](std::size_t i) {
-      while (parent[i] != i) {
-        parent[i] = parent[parent[i]];
-        i = parent[i];
-      }
-      return i;
-    };
-    std::map<std::pair<ExactRegionVarKind, semantic::Index>, std::size_t> owners;
-    for (std::size_t i = 0; i < refs.size(); ++i) {
-      for (const auto &dependency : factors_[refs[i]].dependencies) {
-        const auto owner = owners.emplace(dependency, i);
-        if (!owner.second) parent[find(i)] = find(owner.first->second);
-      }
-    }
-    std::map<std::size_t, Refs> components;
-    for (std::size_t i = 0; i < refs.size(); ++i) {
-      components[find(i)].push_back(refs[i]);
-    }
-
-    semantic::Index node;
-    if (components.size() > 1U) {
-      std::vector<semantic::Index> nodes;
-      for (const auto &component : components) nodes.push_back(compile(component.second));
-      node = compiled_math_algebra_node(
-          &math, CompiledMathNodeKind::Product, std::move(nodes));
-    } else {
-      auto region = exact_order_region_one();
-      for (const auto ref : refs) region = exact_order_region_conjoin(region, factors_[ref].region);
-      node = project(std::move(region));
-    }
-
-    return node;
-  }
-
   ExactVariantBuildState *plan_;
   ExactOrderRegionBuilder builder_;
-  ExactProjectionRelationOps ops_;
   std::vector<Factor> factors_;
 };
 
@@ -2207,7 +1352,9 @@ inline std::vector<ExactOutcomeRegionBranch> exact_order_region_scenario_branche
     // Build the complete geometry first so all generated latent times precede
     // the projection planner's fresh time ids.
     std::vector<ExactOrderRegionExpr> competitors;
+    competitors.reserve(outcome_context.competitors.size());
     for (const auto &competitor : outcome_context.competitors) {
+      if (expr_certainly_not_completed_by_active(*plan, formula, competitor.expr_root)) continue;
       ExactOrderRegionExpr non_win;
       if (!exact_order_region_competitor_plan_non_win(
               *plan, formula, competitor, branch.expr,
@@ -2227,13 +1374,9 @@ inline semantic::Index exact_order_region_probability_root(
     const std::size_t scenario) {
   ExactOrderRegionBuilder builder;
   auto branches = exact_order_region_scenario_branches(plan, context, scenario, &builder);
-  const ExactProjectionRelationOps ops{
-      exact_order_region_factor_context_overlaps_expr,
-      exact_order_region_expr_relation_can_collapse,
-      exact_order_region_expand_relation_factor};
   std::vector<semantic::Index> nodes;
   for (auto &branch : branches) {
-    ExactRegionFactorCompiler compiler(plan, builder, ops);
+    ExactRegionFactorCompiler compiler(plan, builder);
     compiler.append(std::move(branch.target));
     for (std::size_t i = 0; i < branch.competitors.size(); ++i) {
       compiler.append(std::move(branch.competitors[i]));

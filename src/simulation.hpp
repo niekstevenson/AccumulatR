@@ -10,7 +10,6 @@
 #include <vector>
 
 #include "compile/prep_to_semantic.hpp"
-#include "compile/simulation_program.hpp"
 #include "leaf/random.hpp"
 
 namespace accumulatr::simulation {
@@ -35,7 +34,6 @@ struct Component {
 
 struct Program {
   explicit Program(const Rcpp::List &prep) : model(compile::compile_prep(prep)) {
-    compile::normalize_simulation_expressions(model);
     const Rcpp::List observation(prep["observation"]);
     readouts = Rcpp::as<int>(observation["n_outcomes"]);
     const int global_readouts = Rcpp::as<int>(observation["global_n_outcomes"]);

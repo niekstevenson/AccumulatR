@@ -252,35 +252,9 @@ inline std::vector<ExactOrderRegionExprValueFactor>
 exact_region_expr_atoms(const ExactRegionCell &cell) {
   std::vector<ExactOrderRegionExprValueFactor> out;
   for (const auto &atom : cell.atoms) {
-    if (atom.lhs.kind != ExactRegionVarKind::ExprTime ||
-        atom.rhs.kind != ExactRegionVarKind::Time) {
-      continue;
-    }
-    if (atom.kind == ExactRegionAtomKind::ExprBefore) {
-      out.push_back(
-	          ExactOrderRegionExprValueFactor{
-	              atom.lhs.id,
-	              atom.rhs.id,
-	              true,
-	              atom.inclusive,
-	              false});
-	    } else if (atom.kind == ExactRegionAtomKind::ExprNotBefore) {
-	      out.push_back(
-	          ExactOrderRegionExprValueFactor{
-	              atom.lhs.id,
-	              atom.rhs.id,
-	              false,
-	              atom.inclusive,
-	              false});
-	    } else if (atom.kind == ExactRegionAtomKind::ExprDensity) {
-	      out.push_back(
-	          ExactOrderRegionExprValueFactor{
-	              atom.lhs.id,
-	              atom.rhs.id,
-	              true,
-	              false,
-	              true});
-    }
+    if (atom.lhs.kind != ExactRegionVarKind::ExprTime) continue;
+    out.push_back({atom.lhs.id, atom.rhs.id, atom.kind != ExactRegionAtomKind::ExprNotBefore,
+                   atom.inclusive, atom.kind == ExactRegionAtomKind::ExprDensity});
   }
   return out;
 }
@@ -288,10 +262,8 @@ exact_region_expr_atoms(const ExactRegionCell &cell) {
 inline semantic::Index exact_region_expr_density_time(
     const ExactRegionCell &cell,
     const semantic::Index expr_id) {
-  for (const auto &factor : exact_region_expr_atoms(cell)) {
-    if (factor.expr_id == expr_id && factor.density) {
-      return factor.time_id;
-    }
+  for (const auto &atom : cell.atoms) {
+    if (atom.kind == ExactRegionAtomKind::ExprDensity && atom.lhs.id == expr_id) return atom.rhs.id;
   }
   return semantic::kInvalidIndex;
 }

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <map>
 #include <memory>
 #include <unordered_map>
 
@@ -234,18 +235,6 @@ struct ExactOrderRegionProjectionCandidate {
   ExactOrderRegionProjectionBounds bounds;
 };
 
-struct ExactProjectionRelationOps {
-  bool (*context_overlaps_expr)(const ExactVariantBuildState &,
-                                const ExactRegionCell &,
-                                semantic::Index){nullptr};
-  bool (*relation_can_collapse)(const ExactVariantBuildState &,
-                                semantic::Index){nullptr};
-  bool (*expand_relation)(const ExactVariantBuildState &,
-                          const ExactOrderRegionExprValueFactor &,
-                          ExactOrderRegionBuilder *,
-                          ExactOrderRegionExpr *){nullptr};
-};
-
 struct ExactProjectionCost {
   semantic::Index generic_integral_nodes{0};
   semantic::Index max_integral_depth{0};
@@ -314,7 +303,6 @@ struct ExactProjectionMemoKey {
   std::vector<semantic::Index> blocked_time_ids;
   std::vector<semantic::Index> projected_latent_time_ids;
   semantic::Index builder_time_id{semantic::kInvalidIndex};
-  semantic::Index relation_ops_id{0};
 
   bool operator==(const ExactProjectionMemoKey &other) const noexcept {
     if (term.sign != other.term.sign ||
@@ -323,8 +311,7 @@ struct ExactProjectionMemoKey {
         term.equalities.size() != other.term.equalities.size() ||
         blocked_time_ids != other.blocked_time_ids ||
         projected_latent_time_ids != other.projected_latent_time_ids ||
-        builder_time_id != other.builder_time_id ||
-        relation_ops_id != other.relation_ops_id) {
+        builder_time_id != other.builder_time_id) {
       return false;
     }
     for (std::size_t i = 0; i < term.atoms.size(); ++i) {
@@ -375,7 +362,6 @@ struct ExactProjectionMemoKeyHash {
     }
     combine(&seed, key.projected_latent_time_ids.size());
     combine(&seed, static_cast<std::size_t>(key.builder_time_id));
-    combine(&seed, static_cast<std::size_t>(key.relation_ops_id));
     return seed;
   }
 
@@ -386,7 +372,6 @@ private:
 };
 
 struct ExactProjectionPlannerState {
-  std::vector<ExactProjectionRelationOps> relation_ops;
   std::unordered_map<
       ExactProjectionMemoKey,
       ExactProjectionPlanPtr,
@@ -837,49 +822,36 @@ inline bool exact_projection_apply_density_projection(
   return !term->impossible;
 }
 
-inline bool exact_projection_relation_factor_coupled(
-    const ExactVariantBuildState &plan,
-    const ExactRegionCell &term,
-    const ExactOrderRegionExprValueFactor &factor,
-    const ExactProjectionRelationOps *ops) {
-  if (ops == nullptr || factor.density) {
-    return false;
-  }
-  if (ops->relation_can_collapse != nullptr &&
-      !ops->relation_can_collapse(plan, factor.expr_id)) {
-    return true;
-  }
-  if (exact_region_time_is_latent_variable(factor.time_id)) {
-    return true;
-  }
-  return ops->context_overlaps_expr != nullptr &&
-         ops->context_overlaps_expr(plan, term, factor.expr_id);
-}
+inline bool exact_order_region_expr_at_time(
+    const ExactVariantBuildState &, semantic::Index, semantic::Index,
+    ExactOrderRegionBuilder *, ExactOrderRegionExpr *);
+
+inline bool exact_order_region_expand_relation_factor(
+    const ExactVariantBuildState &, const ExactOrderRegionExprValueFactor &,
+    ExactOrderRegionBuilder *, ExactOrderRegionExpr *);
 
 inline std::vector<ExactOrderRegionExprValueFactor>
 exact_projection_coupled_relation_factors(
     const ExactVariantBuildState &plan,
-    const ExactRegionCell &term,
-    const ExactProjectionRelationOps *ops) {
+    const ExactRegionCell &term) {
   std::vector<ExactOrderRegionExprValueFactor> out;
-  for (const auto &factor : exact_region_expr_atoms(term)) {
-    if (exact_projection_relation_factor_coupled(plan, term, factor, ops)) {
-      out.push_back(factor);
+  using Kind = ExactRegionAtomKind;
+  for (const auto &relation : term.atoms) {
+    if (relation.kind != Kind::ExprBefore && relation.kind != Kind::ExprNotBefore) continue;
+    const auto id = relation.lhs.id;
+    const auto overlaps = [&](const auto &atom) {
+      if (&atom == &relation || atom.lhs.kind == ExactRegionVarKind::Time) return false;
+      if (atom.lhs.kind == ExactRegionVarKind::ExprTime) {
+        return expr_supports_overlap(plan, id, atom.lhs.id);
+      }
+      return supports_overlap(plan.expr_supports[id], planned_source_support_for_id(plan, atom.lhs.id));
+    };
+    if (exact_region_time_is_latent_variable(relation.rhs.id) ||
+        !plan.expr_kernels[id].has_completion ||
+        std::any_of(term.atoms.begin(), term.atoms.end(), overlaps)) {
+      out.push_back({id, relation.rhs.id, relation.kind == Kind::ExprBefore, relation.inclusive, false});
     }
   }
-  std::sort(out.begin(), out.end(), exact_order_region_expr_factor_less);
-  out.erase(
-      std::unique(
-          out.begin(),
-          out.end(),
-          [](const auto &lhs, const auto &rhs) {
-            return lhs.expr_id == rhs.expr_id &&
-                   lhs.time_id == rhs.time_id &&
-                   lhs.before == rhs.before &&
-                   lhs.inclusive == rhs.inclusive &&
-                   lhs.density == rhs.density;
-          }),
-      out.end());
   return out;
 }
 
@@ -887,12 +859,8 @@ inline bool exact_projection_materialize_relation_factor(
     const ExactVariantBuildState &plan,
     const ExactRegionCell &term,
     const ExactOrderRegionExprValueFactor &factor,
-    const ExactProjectionRelationOps &ops,
     ExactOrderRegionBuilder *builder,
     ExactOrderRegionExpr *out) {
-  if (ops.expand_relation == nullptr || factor.density) {
-    return false;
-  }
   ExactRegionCell residual = term;
   if (!exact_order_region_remove_expr_value_atom(&residual, factor)) {
     return false;
@@ -905,7 +873,7 @@ inline bool exact_projection_materialize_relation_factor(
   ExactOrderRegionExpr residual_expr;
   residual_expr.terms.push_back(std::move(residual));
   ExactOrderRegionExpr relation;
-  if (!ops.expand_relation(plan, factor, builder, &relation)) {
+  if (!exact_order_region_expand_relation_factor(plan, factor, builder, &relation)) {
     return false;
   }
   *out =
@@ -942,7 +910,6 @@ inline bool exact_projection_plan_cell_memoized(
     ExactRegionCell term,
     std::vector<semantic::Index> blocked_time_ids,
     std::vector<semantic::Index> projected_latent_time_ids,
-    const ExactProjectionRelationOps *ops,
     ExactOrderRegionBuilder builder,
     ExactProjectionPlanPtr *out);
 
@@ -986,7 +953,6 @@ inline ExactProjectionPlanPtr exact_projection_make_project_plan(
     const ExactOrderRegionProjectionCandidate &candidate,
     const std::vector<semantic::Index> &blocked_time_ids,
     const std::vector<semantic::Index> &projected_latent_time_ids,
-    const ExactProjectionRelationOps *ops,
     const ExactOrderRegionBuilder builder) {
   auto next_term = term;
   auto next_blocked_time_ids = blocked_time_ids;
@@ -1006,7 +972,6 @@ inline ExactProjectionPlanPtr exact_projection_make_project_plan(
           std::move(next_term),
           std::move(next_blocked_time_ids),
           std::move(next_projected_latent_time_ids),
-          ops,
           builder,
           &child)) {
     return nullptr;
@@ -1024,20 +989,13 @@ inline ExactProjectionPlanPtr exact_projection_make_project_plan(
   return out;
 }
 
-inline ExactProjectionPlanPtr exact_projection_make_materialized_plan(
+inline ExactProjectionPlanPtr exact_projection_make_sum_plan(
     const ExactVariantBuildState &plan,
-    const ExactRegionCell &term,
-    const ExactOrderRegionExprValueFactor &factor,
+    ExactOrderRegionExpr materialized,
     const std::vector<semantic::Index> &blocked_time_ids,
     const std::vector<semantic::Index> &projected_latent_time_ids,
-    const ExactProjectionRelationOps &ops,
     ExactOrderRegionBuilder builder,
     const ExactProjectionCost *upper_bound) {
-  ExactOrderRegionExpr materialized;
-  if (!exact_projection_materialize_relation_factor(
-          plan, term, factor, ops, &builder, &materialized)) {
-    return nullptr;
-  }
   materialized = exact_order_region_simplify(std::move(materialized));
   if (materialized.terms.empty()) {
     return exact_projection_make_zero_plan(builder);
@@ -1052,17 +1010,16 @@ inline ExactProjectionPlanPtr exact_projection_make_materialized_plan(
     return nullptr;
   }
 
-  for (auto child_term : materialized.terms) {
+  for (auto &child_term : materialized.terms) {
     ExactProjectionPlanPtr child;
     if (!exact_projection_plan_cell_memoized(
             plan,
             std::move(child_term),
             blocked_time_ids,
             projected_latent_time_ids,
-            &ops,
             builder,
             &child)) {
-      continue;
+      return nullptr;
     }
     builder = child->builder_after;
     out->cost = exact_projection_cost_sum(out->cost, child->cost);
@@ -1072,34 +1029,128 @@ inline ExactProjectionPlanPtr exact_projection_make_materialized_plan(
       return nullptr;
     }
   }
-  if (out->children.empty()) {
-    return nullptr;
-  }
   out->builder_after = builder;
   return out;
 }
 
-inline bool exact_projection_relation_ops_equal(
-    const ExactProjectionRelationOps &lhs,
-    const ExactProjectionRelationOps &rhs) noexcept {
-  return lhs.context_overlaps_expr == rhs.context_overlaps_expr &&
-         lhs.relation_can_collapse == rhs.relation_can_collapse &&
-         lhs.expand_relation == rhs.expand_relation;
-}
-
-inline semantic::Index exact_projection_relation_ops_id(
-    ExactProjectionPlannerState *state,
-    const ExactProjectionRelationOps *ops) {
-  if (ops == nullptr) {
-    return 0;
-  }
-  for (std::size_t i = 0; i < state->relation_ops.size(); ++i) {
-    if (exact_projection_relation_ops_equal(state->relation_ops[i], *ops)) {
-      return static_cast<semantic::Index>(i + 1U);
+// Condition once on a common event B, before enumerating release orders.
+// For B < t, inhibit(X, B) survives to t iff X > B, and max(Y, B)
+// survives iff Y >= t. For B >= t only X >= t is required. The remaining
+// factors stay in the same cell, so no independence assumption is needed.
+inline bool exact_projection_condition_on_event(
+    const ExactVariantBuildState &plan,
+    const ExactRegionCell &term,
+    const std::vector<ExactOrderRegionExprValueFactor> &coupled,
+    ExactOrderRegionBuilder *builder,
+    ExactOrderRegionExpr *out) {
+  using semantic::ExprKind;
+  using semantic::Index;
+  using Kind = ExactRegionAtomKind;
+  const auto source = [&](Index expr) { return plan.expr_kernels[expr].event_source_id; };
+  const auto child = [&](const ExactExprKernel &node, Index i) {
+    return plan.program.expr_args[node.children.offset + i];
+  };
+  // Key by clock and deadline. Different observed ranks need different
+  // inequalities even when they refer to the same clock.
+  using Key = std::pair<Index, Index>;
+  std::map<Key, unsigned> uses;
+  for (const auto &factor : coupled) {
+    if (factor.before || !factor.inclusive) continue;
+    const auto &node = plan.expr_kernels[factor.expr_id];
+    if (node.kind == ExprKind::Guard) {
+      ++uses[{node.guard_blocker_expr_id, factor.time_id}];
+    } else if (node.kind == ExprKind::And) {
+      for (Index i = 0; i < node.children.size; ++i) {
+        ++uses[{child(node, i), factor.time_id}];
+      }
     }
   }
-  state->relation_ops.push_back(*ops);
-  return static_cast<semantic::Index>(state->relation_ops.size());
+  Index event = semantic::kInvalidIndex, t = semantic::kInvalidIndex;
+  unsigned most = 1;
+  for (const auto &[key, count] : uses) {
+    if (count < most) continue;
+    const auto id = source(key.first);
+    const auto var = id == semantic::kInvalidIndex
+        ? exact_region_expr_time_var(key.first) : exact_region_source_time_var(id);
+    const bool bound = std::any_of(term.atoms.begin(), term.atoms.end(), [&](const auto &a) {
+      return exact_region_var_equal(a.lhs, var);
+    });
+    if (count + bound > most) {
+      event = key.first;
+      t = key.second;
+      most = count + bound;
+    }
+  }
+  if (event == semantic::kInvalidIndex) return false;
+
+  ExactRegionCell residual = term;
+  std::vector<Index> blocked, required;
+  auto &atoms = residual.atoms;
+  atoms.erase(std::remove_if(atoms.begin(), atoms.end(), [&](const auto &atom) {
+    if (atom.kind != Kind::ExprNotBefore || !atom.inclusive || atom.rhs.id != t) return false;
+    const auto &node = plan.expr_kernels[atom.lhs.id];
+    if (node.kind == ExprKind::Guard && node.guard_blocker_expr_id == event) {
+      blocked.push_back(node.guard_ref_expr_id);
+      return true;
+    }
+    if (node.kind == ExprKind::And) {
+      for (Index i = 0; i < node.children.size; ++i) {
+        if (child(node, i) == event) {
+          required.push_back(atom.lhs.id);
+          return true;
+        }
+      }
+    }
+    return false;
+  }), atoms.end());
+
+  const auto lower = [&](ExactRegionCell &cell, Index id, Index time, bool inclusive) {
+    if (source(id) == semantic::kInvalidIndex) {
+      exact_order_region_append_expr_factor(&cell, id, time, false, false, inclusive);
+    } else {
+      exact_order_region_append_lower(&cell, source(id), time, inclusive);
+    }
+  };
+  auto late = residual;
+  lower(late, event, t, true);
+  for (const auto x : blocked) lower(late, x, t, true);
+  if (!late.impossible) out->terms.push_back(std::move(late));
+
+  ExactOrderRegionExpr early;
+  const auto gate = source(event);
+  if (blocked.empty()) {
+    // A prerequisite only needs a bound, not a density or integral.
+    if (gate == semantic::kInvalidIndex) {
+      exact_order_region_append_expr_factor(&residual, event, t, true);
+    } else {
+      exact_order_region_append_upper(&residual, gate, t);
+    }
+    early.terms.push_back(std::move(residual));
+  } else {
+    // Bind B once. Add the comparisons before intersection, which can
+    // identify the release with an existing time in the surrounding cell.
+    const auto time = exact_order_region_new_time(builder);
+    if (!exact_order_region_expr_at_time(plan, event, time, builder, &early)) return false;
+    for (auto &cell : early.terms) {
+      exact_order_region_append_time_order(&cell, time, t);
+      for (const auto x : blocked) lower(cell, x, time, false);
+    }
+    early = exact_order_region_conjoin({{std::move(residual)}}, early);
+  }
+  for (const auto y : required) {
+    const auto &node = plan.expr_kernels[y];
+    ExactOrderRegionExpr tail;
+    for (Index i = 0; i < node.children.size; ++i) {
+      const auto other = child(node, i);
+      if (other == event) continue;
+      auto part = exact_order_region_one();
+      lower(part.terms.front(), other, t, true);
+      tail = exact_order_region_union(tail, part);
+    }
+    early = exact_order_region_conjoin(early, tail);
+  }
+  exact_order_region_append_expr(out, std::move(early));
+  return true;
 }
 
 inline bool exact_projection_plan_cell_memoized(
@@ -1107,7 +1158,6 @@ inline bool exact_projection_plan_cell_memoized(
     ExactRegionCell term,
     std::vector<semantic::Index> blocked_time_ids,
     std::vector<semantic::Index> projected_latent_time_ids,
-    const ExactProjectionRelationOps *ops,
     const ExactOrderRegionBuilder builder,
     ExactProjectionPlanPtr *out) {
   exact_order_region_canonicalize_term(&term);
@@ -1132,14 +1182,13 @@ inline bool exact_projection_plan_cell_memoized(
   // it only duplicates that compiler's work and can enumerate an exponential
   // number of event orderings before the cost bound is even available.
   const auto coupled_relations =
-      exact_projection_coupled_relation_factors(plan, term, ops);
+      exact_projection_coupled_relation_factors(plan, term);
   const bool builder_neutral = coupled_relations.empty();
   ExactProjectionMemoKey key{
       term,
       blocked_time_ids,
       projected_latent_time_ids,
-      builder_neutral ? semantic::kInvalidIndex : builder.next_time_id,
-      exact_projection_relation_ops_id(&state, ops)};
+      builder_neutral ? semantic::kInvalidIndex : builder.next_time_id};
 
   const auto found = state.plans.find(key);
   if (found != state.plans.end()) {
@@ -1160,8 +1209,15 @@ inline bool exact_projection_plan_cell_memoized(
   state.plans.emplace(key, nullptr);
 
   ExactProjectionPlanPtr best;
+  auto conditioned_builder = builder;
+  ExactOrderRegionExpr conditioned;
   if (term.impossible || term.sign == 0.0) {
     best = exact_projection_make_zero_plan(builder);
+  } else if (!coupled_relations.empty() && exact_projection_condition_on_event(
+                 plan, term, coupled_relations, &conditioned_builder, &conditioned)) {
+    best = exact_projection_make_sum_plan(
+        plan, std::move(conditioned), blocked_time_ids, projected_latent_time_ids,
+        conditioned_builder, nullptr);
   } else {
     const auto projection_candidates =
         exact_order_region_projection_candidates(
@@ -1185,28 +1241,22 @@ inline bool exact_projection_plan_cell_memoized(
               candidate,
               blocked_time_ids,
               projected_latent_time_ids,
-              ops,
               builder);
       if (exact_projection_candidate_better(projected, best)) {
         best = std::move(projected);
       }
     }
 
-    if (ops != nullptr && ops->expand_relation != nullptr) {
-      for (const auto &factor : coupled_relations) {
-        auto materialized =
-            exact_projection_make_materialized_plan(
-                plan,
-                term,
-                factor,
-                blocked_time_ids,
-                projected_latent_time_ids,
-                *ops,
-                builder,
-                best == nullptr ? nullptr : &best->cost);
-        if (exact_projection_candidate_better(materialized, best)) {
-          best = std::move(materialized);
-        }
+    for (const auto &factor : coupled_relations) {
+      auto next = builder;
+      ExactOrderRegionExpr expanded;
+      if (!exact_projection_materialize_relation_factor(
+              plan, term, factor, &next, &expanded)) continue;
+      auto materialized = exact_projection_make_sum_plan(
+          plan, std::move(expanded), blocked_time_ids, projected_latent_time_ids,
+          next, best == nullptr ? nullptr : &best->cost);
+      if (exact_projection_candidate_better(materialized, best)) {
+        best = std::move(materialized);
       }
     }
   }
@@ -1551,7 +1601,6 @@ inline bool exact_order_region_lower_term_root(
     const ExactRegionCell &term,
     const semantic::Index source_view_id,
     ExactOrderRegionBuilder *builder,
-    const ExactProjectionRelationOps *ops,
     semantic::Index *out_root_id) {
   ExactProjectionPlanPtr projection_plan;
   if (!exact_projection_plan_cell_memoized(
@@ -1559,7 +1608,6 @@ inline bool exact_order_region_lower_term_root(
           term,
           {},
           {},
-          ops,
           *builder,
           &projection_plan)) {
     return false;

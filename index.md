@@ -1,11 +1,5 @@
 # AccumulatR
 
-------------------------------------------------------------------------
-
-editor_options: markdown: wrap: 72 —
-
-![AccumulatR logo](reference/figures/logo.png)
-
 `AccumulatR` is an R/C++ toolkit for race-model simulation and
 likelihood evaluation.
 
@@ -15,8 +9,14 @@ times and choices.
 
 ## Installation
 
-AccumulatR is not yet on CRAN. To install the current development
-version from GitHub:
+Install the released version from CRAN.
+
+``` r
+
+install.packages("AccumulatR")
+```
+
+Or install the development version from GitHub.
 
 ``` r
 

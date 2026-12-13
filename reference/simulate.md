@@ -36,8 +36,8 @@ simulate(
   `trials`/`racer` blocks in model order. It may supply per-trial
   `component` and per-accumulator `onset` values. Repeat a component
   label across all rows of its trial; `NA` draws a component from the
-  mixture. An onset value replaces a fixed onset or adds a delay to a
-  chained onset; `NA` uses the onset specified in the model.
+  mixture. An onset value replaces a fixed onset or adds a nonnegative
+  delay to a chained onset; `NA` uses the onset specified in the model.
 
 - seed:
 

@@ -117,9 +117,8 @@ data.frame(
 )
 ```
 
-Ranked observations require direct accumulator or pool outcomes. Chained
-onsets are supported, but logical outcome expressions, guessing,
-remapping, censoring, and truncation are not. Observed response times
-must increase strictly and response labels must be distinct. Later
-unobserved ranks use `NA` in both columns; the first response must be
-observed.
+Ranked observations support accumulator, pool, and logical outcomes with
+shared or pooled onsets. Guessing, remapping, censoring, and truncation
+are not supported. Observed response times must increase strictly and
+response labels must be distinct. Later unobserved ranks use `NA` in
+both columns; the first response must be observed.

@@ -46,8 +46,8 @@ Trials are numbered consecutively in input order. To supply
 accumulator-specific onsets, include `trials` and `racer` columns with
 one complete accumulator block per trial in model order. Repeat each
 trial's response and component values across its block. An `onset`
-replaces a fixed onset or adds an offset to a chained onset. Omit it to
-use model defaults.
+replaces a fixed onset or adds a nonnegative delay to a chained onset.
+Omit it to use model defaults.
 
 **Mixtures.** A nonmissing `component` label conditions on that
 component. An omitted or `NA` label averages over the model's mixture

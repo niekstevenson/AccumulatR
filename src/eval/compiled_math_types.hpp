@@ -147,6 +147,7 @@ struct CompiledMathIntegralKernel {
   std::vector<semantic::Index> support_programs;
   semantic::Index density_measure{semantic::kInvalidIndex};
   CompiledMathSourceProductOps density_factors{};
+  bool translation_invariant{false};
 };
 
 struct CompiledMathSourceValueFactor {

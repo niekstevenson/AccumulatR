@@ -11,13 +11,16 @@ enum class DistKind : std::uint8_t {
   Gamma = 1,
   Exgauss = 2,
   LBA = 3,
-  RDM = 4
+  RDM = 4,
+  Normal = 5
 };
 
 constexpr int kMaxDistParamCount = 4;
 
 constexpr std::string_view to_string(DistKind kind) noexcept {
   switch (kind) {
+  case DistKind::Normal:
+    return "normal";
   case DistKind::Lognormal:
     return "lognormal";
   case DistKind::Gamma:
@@ -34,6 +37,7 @@ constexpr std::string_view to_string(DistKind kind) noexcept {
 
 constexpr int dist_param_count(DistKind kind) noexcept {
   switch (kind) {
+  case DistKind::Normal:
   case DistKind::Lognormal:
     return 2;
   case DistKind::Gamma:
@@ -64,7 +68,9 @@ inline bool try_parse_dist_kind(std::string_view text, DistKind *out) noexcept {
   };
 
   DistKind parsed{};
-  if (eq_lower("lognormal")) {
+  if (eq_lower("normal")) {
+    parsed = DistKind::Normal;
+  } else if (eq_lower("lognormal")) {
     parsed = DistKind::Lognormal;
   } else if (eq_lower("gamma")) {
     parsed = DistKind::Gamma;

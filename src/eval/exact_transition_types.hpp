@@ -37,7 +37,6 @@ struct ExactSymbolicTransitionTime {
 
 struct ExactSymbolicTransitionScenario {
   ExactSymbolicTransitionTime transition;
-  semantic::Index probability_root_id{semantic::kInvalidIndex};
 };
 
 } // namespace detail

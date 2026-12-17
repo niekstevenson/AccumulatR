@@ -41,7 +41,9 @@ nonnegative delay to a chained onset. Omit it to use model defaults.
 An omitted or \code{NA} label averages over the model's mixture probabilities.
 
 \strong{Missing observations.} For single-response models, \code{R = NA} and \code{rt = NA}
-denote no observed response. A finite \code{rt} requires a response label.
+denote no observed response when there is no censoring code. With a code,
+they denote a censored response of unknown identity. A finite \code{rt} requires
+a response label.
 A known response with \code{rt = NA} requires a censoring code or a model with
 an observation rule such as \code{guess} or \code{map_outcome_to}.
 
@@ -51,10 +53,15 @@ times must increase strictly. Later pairs may both be \code{NA}; all subsequent
 ranks must then also be missing. Ranked observations support neither
 censoring/truncation nor guessing/remapping rules.
 
-\strong{Censoring and truncation.} \code{LT} and \code{UT} define the observation window.
-An active truncation window conditions the likelihood on an observable
-response with \eqn{LT \le rt \le UT}. For a censored trial set \code{rt = NA}
-and use:
+\strong{Censoring and truncation.} \code{LT} and \code{UT} apply only to finite response
+times. The likelihood conditions each truncated trial on a response within
+\eqn{LT \le rt \le UT} or no observed response. Nonresponses include
+outcomes mapped to \code{NA}. For a known response with a missing time and
+no censoring code, the likelihood integrates over the uncensored part
+of the truncation window.
+
+Censoring records a response whose time falls in a known interval.
+For a censored trial set \code{rt = NA} and supply a \code{missingness} code.
 \itemize{
 \item \code{missingness = 1} for \eqn{LT \le rt < LC};
 \item \code{missingness = 2} for \eqn{UC < rt \le UT};
@@ -63,8 +70,8 @@ and use:
 
 \code{R} may retain a known response or be \code{NA}. Uncensored trials use
 \code{missingness = NA}. Missing bounds default to \code{LT = LC = 0} and
-\code{UC = UT = Inf}. These bounds describe the recorded response time.
-Times exactly at \code{LC} or \code{UC} remain uncensored.
+\code{UC = UT = Inf}. The windows \verb{[LT, UT]} and \verb{[LC, UC]} must overlap.
+Exact times must lie in both windows, including their endpoints.
 }
 \examples{
 spec <- race_spec()

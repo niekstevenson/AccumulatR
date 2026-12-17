@@ -1050,6 +1050,71 @@ inline bool exact_projection_condition_on_event(
   const auto child = [&](const ExactExprKernel &node, Index i) {
     return plan.program.expr_args[node.children.offset + i];
   };
+  const auto lower = [&](ExactRegionCell &cell, Index id, Index time, bool inclusive) {
+    if (source(id) == semantic::kInvalidIndex) {
+      exact_order_region_append_expr_factor(&cell, id, time, false, false, inclusive);
+    } else {
+      exact_order_region_append_lower(&cell, source(id), time, inclusive);
+    }
+  };
+  const auto earlier = [&](ExactRegionCell &cell, Index id, Index time) {
+    if (source(id) == semantic::kInvalidIndex) {
+      exact_order_region_append_expr_factor(&cell, id, time, true);
+    } else {
+      exact_order_region_append_upper(&cell, source(id), time);
+    }
+  };
+  // Once a reference time is bound, a guard can miss its deadline only
+  // through a late release or a strictly earlier blocker. Partition on the
+  // first such blocker, reusing bounds from any successful guard.
+  const auto each_blocker = [&](Index id, auto apply) {
+    const auto &node = plan.expr_kernels[id];
+    if (node.kind != ExprKind::Or) return apply(id);
+    for (Index i = 0; i < node.children.size; ++i) apply(child(node, i));
+  };
+  for (const auto &miss : coupled) {
+    const auto &guard = plan.expr_kernels[miss.expr_id];
+    if (miss.before || guard.kind != ExprKind::Guard) continue;
+    const auto ref = source(guard.guard_ref_expr_id);
+    if (ref == semantic::kInvalidIndex) continue;
+    auto u = exact_order_region_exact_time_for_source(term, ref);
+    const auto hit = std::find_if(coupled.begin(), coupled.end(), [&](const auto &factor) {
+      const auto &node = plan.expr_kernels[factor.expr_id];
+      return factor.before && node.kind == ExprKind::Guard &&
+          node.guard_ref_expr_id == guard.guard_ref_expr_id;
+    });
+    if (u == semantic::kInvalidIndex && hit == coupled.end()) continue;
+    auto cell = term;
+    exact_order_region_remove_expr_value_atom(&cell, miss);
+    if (hit != coupled.end()) {
+      if (u == semantic::kInvalidIndex) {
+        u = exact_order_region_new_time(builder);
+        exact_order_region_append_exact(&cell, ref, u);
+      }
+      exact_order_region_remove_expr_value_atom(&cell, *hit);
+      exact_order_region_append_time_order(&cell, u, hit->time_id, !hit->inclusive);
+      each_blocker(plan.expr_kernels[hit->expr_id].guard_blocker_expr_id,
+                   [&](Index id) { lower(cell, id, u, true); });
+    }
+    auto late = cell;
+    exact_order_region_append_time_order(&late, miss.time_id, u, !miss.inclusive);
+    if (!late.impossible) out->terms.push_back(std::move(late));
+    exact_order_region_append_time_order(&cell, u, miss.time_id, miss.inclusive);
+    if (cell.impossible) return true;
+    for (const auto &other : coupled) {
+      if (other.before || other.time_id != u || plan.expr_kernels[other.expr_id].kind != ExprKind::Or)
+        continue;
+      exact_order_region_remove_expr_value_atom(&cell, other);
+      each_blocker(other.expr_id, [&](Index id) { lower(cell, id, u, other.inclusive); });
+    }
+    each_blocker(guard.guard_blocker_expr_id, [&](Index id) {
+      auto blocked = cell;
+      earlier(blocked, id, u);
+      if (!blocked.impossible) out->terms.push_back(std::move(blocked));
+      lower(cell, id, u, true);
+    });
+    return true;
+  }
   // Key by clock and deadline. Different observed ranks need different
   // inequalities even when they refer to the same clock.
   using Key = std::pair<Index, Index>;
@@ -1104,27 +1169,15 @@ inline bool exact_projection_condition_on_event(
     return false;
   }), atoms.end());
 
-  const auto lower = [&](ExactRegionCell &cell, Index id, Index time, bool inclusive) {
-    if (source(id) == semantic::kInvalidIndex) {
-      exact_order_region_append_expr_factor(&cell, id, time, false, false, inclusive);
-    } else {
-      exact_order_region_append_lower(&cell, source(id), time, inclusive);
-    }
-  };
   auto late = residual;
   lower(late, event, t, true);
   for (const auto x : blocked) lower(late, x, t, true);
   if (!late.impossible) out->terms.push_back(std::move(late));
 
   ExactOrderRegionExpr early;
-  const auto gate = source(event);
   if (blocked.empty()) {
     // A prerequisite only needs a bound, not a density or integral.
-    if (gate == semantic::kInvalidIndex) {
-      exact_order_region_append_expr_factor(&residual, event, t, true);
-    } else {
-      exact_order_region_append_upper(&residual, gate, t);
-    }
+    earlier(residual, event, t);
     early.terms.push_back(std::move(residual));
   } else {
     // Bind B once. Add the comparisons before intersection, which can

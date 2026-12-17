@@ -19,7 +19,8 @@ inline bool prepare_cumulative_lanes(
     const ExactVariantPlan &plan, const CompiledMathIntegralKernel &kernel,
     const ExactLaneSourceState &sources, const CompiledLaneFrame &frame,
     const semantic::Index *lanes, const std::size_t count,
-    double *lower, double *upper, const bool reverse, CumulativeLaneWorkspace *work) {
+    double *lower, double *upper, const bool reverse, const bool full_support,
+    CumulativeLaneWorkspace *work) {
   work->order.clear();
   for (std::size_t i = 0; i < count; ++i)
     if (upper[i] > lower[i] && std::isfinite(upper[i])) work->order.push_back(i);
@@ -44,6 +45,8 @@ inline bool prepare_cumulative_lanes(
       set(i, 1 + j, frame.time(kernel.cumulative_times[j], lane));
   }
   std::size_t field = 1 + kernel.cumulative_times.size();
+  const auto anchor = full_support ? sources.leaf_batch(kernel.cumulative_leaves.front())
+                                   : ExactLaneLeafBatchView{};
   for (const auto leaf : kernel.cumulative_leaves) {
     const auto input = sources.leaf_batch(leaf);
     const auto parameters = leaf::dist_param_count(
@@ -54,7 +57,8 @@ inline bool prepare_cumulative_lanes(
       const auto row = input.physical_row(source);
       set(i, field, input.q(source, row));
       set(i, field + 1, input.t0(row));
-      set(i, field + 2, input.onset(row));
+      const double origin = full_support ? anchor.onset(anchor.physical_row(source)) : 0.0;
+      set(i, field + 2, input.onset(row) - origin);
       for (int p = 0; p < parameters; ++p) set(i, field + 3 + p, input.param(p, row));
     }
     field += 3 + parameters;
@@ -74,7 +78,7 @@ inline bool prepare_cumulative_lanes(
     while (end < work->order.size() &&
            work->hashes[work->order[begin]] == work->hashes[work->order[end]] &&
            compare_keys(work->order[begin], work->order[end]) == 0) ++end;
-    if (end - begin >= kCumulativeMinimumRequests) {
+    if (end - begin >= (full_support ? 2U : kCumulativeMinimumRequests)) {
       if (!shared) {
         work->lower.assign(lower, lower + count);
         work->upper.assign(upper, upper + count);

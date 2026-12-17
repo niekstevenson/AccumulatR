@@ -634,7 +634,25 @@ template <leaf::DistKind Kind, std::uint8_t Mask>
   const auto *q = input.q();
   const auto *p0 = input.parameter(0U);
   const auto *p1 = input.parameter(1U);
-  if constexpr (Kind == leaf::DistKind::Gamma) {
+  if constexpr (Kind == leaf::DistKind::Normal) {
+    for (std::size_t i = 0; i < input.count; ++i) {
+      auto fill = exact_source_impossible_fill();
+      if (elapsed[i] > 0) {
+        const double lower = -p0[i] / p1[i], width = elapsed[i] / p1[i];
+        const double z = lower > 0 ? lower + width : (elapsed[i] - p0[i]) / p1[i];
+        // Cancel the common exponential when the truncation is in the upper tail.
+        const double mass = lower > 0 ? normal_tail_factor(lower) : 0.5 * std::erfc(lower * M_SQRT1_2);
+        const double e = std::exp(-0.5 * (lower > 0 ? width * (lower + z) : z * z)) / mass;
+        const double survival = z > 0 ? e * normal_tail_factor(z) : 0.0;
+        const double cdf = z > 0 ? 1 - survival
+                                 : 0.5 * (std::erfc(-z * M_SQRT1_2) - std::erfc(-lower * M_SQRT1_2)) / mass;
+        fill = exact_source_finish_base_fill<Mask>(kInverseSqrtTwoPi * e / p1[i], cdf, q[i]);
+        if constexpr ((Mask & kLeafChannelSurvival) != 0U)
+          if (z > 0) fill.survival = clamp_probability(q[i] + (1.0 - q[i]) * survival);
+      }
+      source_lane_store_fill_masked<Mask>(out, i, fill);
+    }
+  } else if constexpr (Kind == leaf::DistKind::Gamma) {
     for (std::size_t i = 0U; i < input.count; ++i) {
       auto fill = exact_source_impossible_fill();
       const double x = elapsed[i];

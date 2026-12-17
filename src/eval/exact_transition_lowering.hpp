@@ -276,10 +276,11 @@ inline bool expr_certainly_not_completed_by_active(
     return true;
   case semantic::ExprKind::TrueExpr:
     return false;
-  case semantic::ExprKind::Event:
-    return scenario_source_known_after_active(
-        scenario,
-        program.expr_source_ids[static_cast<std::size_t>(expr_idx)]);
+  case semantic::ExprKind::Event: {
+    // A pending pool may still tie its releasing member.
+    const auto id = program.expr_source_ids[pos];
+    return id < program.layout.n_leaves && scenario_source_known_after_active(scenario, id);
+  }
   case semantic::ExprKind::And:
     return expr_children_any_not_completed_by_active(
         plan,
@@ -308,10 +309,9 @@ inline bool expr_certainly_not_completed_by_active(
         !expr_is_simple_event(program, blocker)) {
       return false;
     }
-    return scenario_source_known_before_source(
-        scenario,
-        program.expr_source_ids[static_cast<std::size_t>(blocker)],
-        program.expr_source_ids[static_cast<std::size_t>(ref)]);
+    const auto a = program.expr_source_ids[blocker], b = program.expr_source_ids[ref];
+    return a < program.layout.n_leaves && b < program.layout.n_leaves &&
+        scenario_source_known_before_source(scenario, a, b);
   }
   case semantic::ExprKind::Not:
     return false;
@@ -539,6 +539,7 @@ inline std::vector<ExactSymbolicTransitionScenario> build_logical_transition_sce
     const auto child_kind = static_cast<semantic::ExprKind>(
         program.expr_kind[static_cast<std::size_t>(child)]);
     if (child_kind == semantic::ExprKind::Impossible) {
+      if (kind == semantic::ExprKind::Or) continue;
       return {};
     }
     if (child_kind == semantic::ExprKind::TrueExpr) {
@@ -551,7 +552,8 @@ inline std::vector<ExactSymbolicTransitionScenario> build_logical_transition_sce
   for (std::size_t i = 0; i < normalized_children.size(); ++i) {
     child_scenarios[i] =
         build_expr_transition_scenarios(plan, normalized_children[i]);
-    if (kind == semantic::ExprKind::Or && child_scenarios[i].empty()) {
+    if (kind == semantic::ExprKind::Or && child_scenarios[i].empty() &&
+        !plan.expr_kernels[normalized_children[i]].has_completion) {
       throw std::runtime_error(
           "exact kernel does not support logical-not branches inside first_of()/or outcomes");
     }
@@ -568,6 +570,17 @@ inline std::vector<ExactSymbolicTransitionScenario> build_logical_transition_sce
           continue;
         }
         const auto child = normalized_children[other];
+        // A sibling that needs the releasing source cannot finish earlier.
+        // In a minimum it adds no tail constraint. In a maximum only its
+        // coincident transitions can contribute.
+        const auto &siblings = child_scenarios[other];
+        if (kind == semantic::ExprKind::Or && siblings.empty()) continue;
+        const bool needs_release = !siblings.empty() &&
+            std::all_of(siblings.begin(), siblings.end(), [&](const auto &candidate) {
+              return scenario_source_happens_by_transition(
+                  candidate, child_scenario.transition.release_source_id);
+            });
+        if (kind == semantic::ExprKind::Or && needs_release) continue;
         std::vector<ExactSymbolicTransitionScenario> next;
         for (const auto &branch : branches) {
           auto scenario = branch;
@@ -575,24 +588,13 @@ inline std::vector<ExactSymbolicTransitionScenario> build_logical_transition_sce
           if (kind == semantic::ExprKind::And) {
             // A child sharing the releasing source contributes its own
             // prerequisites, not a requirement that the release happened earlier.
-            for (const auto &tied : child_scenarios[other]) {
+            for (const auto &tied : siblings) {
               auto coincident = branch;
               if (merge_coincident_transition_requirements(&coincident, tied)) {
                 next.push_back(std::move(coincident));
               }
             }
-            // If every child scenario requires this source, the child cannot
-            // finish earlier; its coincident cases above exhaust the paths.
-            if (!child_scenarios[other].empty() &&
-                std::all_of(
-                    child_scenarios[other].begin(),
-                    child_scenarios[other].end(),
-                    [&](const ExactSymbolicTransitionScenario &candidate) {
-                      return scenario_source_happens_by_transition(
-                          candidate, branch.transition.release_source_id);
-                    })) {
-              continue;
-            }
+            if (needs_release) continue;
             ok = append_ready_requirement(&scenario, plan, child);
             if (ok && expr_is_simple_event(plan.program, child)) {
               ok = append_source_truth_constraints(
@@ -711,15 +713,6 @@ inline std::vector<ExactSymbolicTransitionScenario> build_expr_transition_scenar
   throw std::runtime_error("unsupported exact outcome expression");
 }
 
-struct ExactCompetitorCandidate {
-  semantic::Index expr_root{semantic::kInvalidIndex};
-  semantic::Index outcome_index{semantic::kInvalidIndex};
-};
-
-struct ExactTargetCompetitorPlan {
-  std::vector<ExactCompetitorRegionPlan> competitors;
-};
-
 inline void canonicalize_transition_relation_template(
     ExactRelationTemplate *relation_template) {
   std::vector<std::pair<semantic::Index, ExactRelation>> relation_pairs;
@@ -753,125 +746,36 @@ inline void canonicalize_transition_relation_template(
   }
 }
 
-inline std::vector<ExactSymbolicTransitionScenario>
-finalize_symbolic_transition_scenarios(
-    ExactVariantBuildState *plan,
-    std::vector<ExactSymbolicTransitionScenario> scenarios) {
-  for (auto &scenario : scenarios) {
-    canonicalize_transition_relation_template(
-        &scenario.transition.relation_template);
-  }
-  return scenarios;
-}
-
-inline std::vector<ExactCompetitorCandidate> planned_competitor_candidates(
-    const ExactVariantBuildState &plan,
-    const semantic::Index target_outcome_idx) {
+// Projection emits one entry per competing outcome. Share its immutable
+// scenarios across targets, even when a reduced expression has several uses.
+inline std::vector<ExactCompetitorRegionPlan> compile_target_competitors(
+    const ExactVariantBuildState &plan, const semantic::Index target,
+    const std::vector<semantic::Index> &roots) {
   const auto &program = plan.program;
-  if (target_outcome_idx < 0 ||
-      target_outcome_idx + 1 >=
-          static_cast<semantic::Index>(program.outcome_competitor_offsets.size())) {
-    throw std::runtime_error("exact competitor plan has invalid target outcome");
-  }
-
-  const auto begin =
-      program.outcome_competitor_offsets[static_cast<std::size_t>(target_outcome_idx)];
-  const auto end =
-      program.outcome_competitor_offsets[static_cast<std::size_t>(target_outcome_idx + 1)];
-  std::vector<ExactCompetitorCandidate> competitors;
-  competitors.reserve(static_cast<std::size_t>(end - begin));
-  for (semantic::Index pos = begin; pos < end; ++pos) {
-    const auto idx = static_cast<std::size_t>(pos);
-    const auto expr_root = program.outcome_competitor_expr_roots[idx];
-    if (expr_root == semantic::kInvalidIndex) {
-      continue;
-    }
-    ExactCompetitorCandidate candidate;
-    candidate.expr_root = expr_root;
-    candidate.outcome_index =
-        idx < program.outcome_competitor_indices.size()
-            ? program.outcome_competitor_indices[idx]
-            : semantic::kInvalidIndex;
-    const bool duplicate = std::any_of(
-        competitors.begin(),
-        competitors.end(),
-        [&](const ExactCompetitorCandidate &existing) {
-          return existing.expr_root == candidate.expr_root &&
-                 existing.outcome_index == candidate.outcome_index;
-        });
-    if (!duplicate) {
-      competitors.push_back(candidate);
-    }
+  const auto begin = program.outcome_competitor_offsets[target];
+  const auto end = program.outcome_competitor_offsets[target + 1];
+  std::vector<ExactCompetitorRegionPlan> competitors;
+  competitors.reserve(end - begin);
+  for (auto pos = begin; pos < end; ++pos) {
+    const auto root = roots[pos];
+    if (root == semantic::kInvalidIndex || plan.scenarios_by_expr[root].empty()) continue;
+    const auto index = program.outcome_competitor_indices[pos];
+    competitors.push_back({root, index, index < target, plan.scenarios_by_expr[root]});
   }
   return competitors;
 }
 
-inline ExactTargetCompetitorPlan build_target_competitor_plan(
-    ExactVariantBuildState *plan,
-    const semantic::Index target_outcome_idx) {
-  ExactTargetCompetitorPlan target_plan;
-  const auto competitors =
-      planned_competitor_candidates(*plan, target_outcome_idx);
-  target_plan.competitors.reserve(competitors.size());
-  const auto &program = plan->program;
-  for (const auto &competitor : competitors) {
-    ExactCompetitorRegionPlan competitor_plan;
-    competitor_plan.expr_root = competitor.expr_root;
-    competitor_plan.wins_readiness_ties =
-        competitor.outcome_index < target_outcome_idx;
-    if (competitor.outcome_index != semantic::kInvalidIndex) {
-      competitor_plan.outcome_indices.push_back(competitor.outcome_index);
-    }
-    if (competitor.outcome_index != semantic::kInvalidIndex &&
-        competitor.outcome_index <
-            static_cast<semantic::Index>(plan->outcomes.size()) &&
-        program.outcome_expr_root[
-            static_cast<std::size_t>(competitor.outcome_index)] ==
-            competitor.expr_root) {
-      competitor_plan.scenarios =
-          plan->outcomes[static_cast<std::size_t>(competitor.outcome_index)]
-              .scenarios;
-    } else {
-      competitor_plan.scenarios =
-          finalize_symbolic_transition_scenarios(
-              plan,
-              build_expr_transition_scenarios(*plan, competitor.expr_root));
-    }
-    if (!competitor_plan.scenarios.empty()) {
-      target_plan.competitors.push_back(std::move(competitor_plan));
-    }
-  }
-  return target_plan;
-}
-
-inline std::vector<ExactTargetCompetitorPlan> compile_target_competitor_plans(
-    ExactVariantBuildState *plan) {
-  std::vector<ExactTargetCompetitorPlan> competitor_plans;
-  competitor_plans.reserve(plan->outcomes.size());
-  for (semantic::Index target_outcome_idx = 0;
-       target_outcome_idx < static_cast<semantic::Index>(plan->outcomes.size());
-       ++target_outcome_idx) {
-    competitor_plans.push_back(
-        build_target_competitor_plan(plan, target_outcome_idx));
-  }
-  return competitor_plans;
-}
-
 inline void compile_exact_outcome_transition_scenarios(
-    ExactVariantBuildState *plan,
-    const std::size_t n_outcome_codes) {
-  plan->outcome_index_by_code.assign(
-      n_outcome_codes + 1U,
-      semantic::kInvalidIndex);
+    ExactVariantBuildState *plan, const std::size_t n_outcome_codes,
+    const std::vector<semantic::Index> &competitor_roots) {
+  plan->outcome_index_by_code.assign(n_outcome_codes + 1U, semantic::kInvalidIndex);
   const auto &program = plan->program;
-  plan->outcomes.clear();
-  plan->outcomes.reserve(program.outcome_expr_root.size());
+  plan->scenarios_by_expr.resize(plan->expr_kernels.size());
+  std::vector<bool> needed(plan->expr_kernels.size());
+  for (const auto root : competitor_roots)
+    if (root != semantic::kInvalidIndex) needed[root] = true;
   for (std::size_t i = 0; i < program.outcome_expr_root.size(); ++i) {
-    const auto expr_root = program.outcome_expr_root[i];
-    ExactOutcomePlan outcome;
-    outcome.scenarios = finalize_symbolic_transition_scenarios(
-        plan,
-        build_expr_transition_scenarios(*plan, expr_root));
+    needed[program.outcome_expr_root[i]] = true;
     const auto outcome_code = program.outcome_codes[i];
     if (outcome_code == semantic::kInvalidIndex ||
         static_cast<std::size_t>(outcome_code) >=
@@ -880,10 +784,15 @@ inline void compile_exact_outcome_transition_scenarios(
     }
     plan->outcome_index_by_code[static_cast<std::size_t>(outcome_code)] =
         static_cast<semantic::Index>(i);
-    plan->outcomes.push_back(std::move(outcome));
+  }
+  for (semantic::Index id = 0; id < static_cast<semantic::Index>(needed.size()); ++id) {
+    if (!needed[id]) continue;
+    auto &scenarios = plan->scenarios_by_expr[id];
+    scenarios = build_expr_transition_scenarios(*plan, id);
+    for (auto &scenario : scenarios)
+      canonicalize_transition_relation_template(&scenario.transition.relation_template);
   }
 }
-
 
 } // namespace detail
 } // namespace accumulatr::eval

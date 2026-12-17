@@ -335,6 +335,8 @@ inline bool exact_order_region_expr_relation(
     ExactOrderRegionExpr *out) {
   if (expr_id == semantic::kInvalidIndex) return false;
   const auto &kernel = plan.expr_kernels[expr_id];
+  if (kernel.kind == semantic::ExprKind::Event)
+    return exact_order_region_monotone_relation(plan, expr_id, time_id, before, inclusive, out);
   if ((kernel.kind == semantic::ExprKind::And || kernel.kind == semantic::ExprKind::Or ||
        kernel.kind == semantic::ExprKind::Guard) &&
       kernel.has_completion) {
@@ -463,86 +465,6 @@ inline bool exact_order_region_transition_requirements_at_times(
   return true;
 }
 
-inline bool exact_order_region_readiness_transition_at_time(
-    const ExactVariantBuildState &plan,
-    const ExactTransitionGuardSet &readiness,
-    const semantic::Index time_id,
-    ExactOrderRegionBuilder *builder,
-    ExactOrderRegionExpr *out) {
-  ExactOrderRegionExpr combined = exact_order_region_zero();
-
-  for (const auto &active_guard : readiness.guards) {
-    if (active_guard.kind != ExactTransitionGuardKind::SourceBefore) {
-      continue;
-    }
-    ExactOrderRegionExpr branch = exact_order_region_one();
-    exact_order_region_append_exact(
-        &branch.terms.back(), active_guard.subject_id, time_id);
-    for (const auto &guard : readiness.guards) {
-      if (guard.kind == ExactTransitionGuardKind::SourceBefore &&
-          guard.subject_id == active_guard.subject_id) {
-        continue;
-      }
-      if (guard.kind == ExactTransitionGuardKind::SourceBefore) {
-        exact_order_region_append_upper(
-            &branch.terms.back(), guard.subject_id, time_id, true);
-      } else if (guard.kind == ExactTransitionGuardKind::ExprBefore) {
-        ExactOrderRegionExpr before;
-        if (!exact_order_region_expr_satisfied_at_time(
-                plan, guard.subject_id, time_id, builder, &before)) {
-          return false;
-        }
-        branch = exact_order_region_conjoin(branch, before);
-      } else {
-        return false;
-      }
-    }
-    combined =
-        exact_order_region_union(
-            std::move(combined),
-            std::move(branch));
-  }
-
-  for (const auto &active_guard : readiness.guards) {
-    if (active_guard.kind != ExactTransitionGuardKind::ExprBefore) {
-      continue;
-    }
-    ExactOrderRegionExpr branch;
-    if (!exact_order_region_expr_at_time(
-            plan, active_guard.subject_id, time_id, builder, &branch)) {
-      return false;
-    }
-    for (const auto &guard : readiness.guards) {
-      if (guard.kind == ExactTransitionGuardKind::ExprBefore &&
-          guard.subject_id == active_guard.subject_id) {
-        continue;
-      }
-      if (guard.kind == ExactTransitionGuardKind::SourceBefore) {
-        for (auto &term : branch.terms) {
-          exact_order_region_append_upper(
-              &term, guard.subject_id, time_id, true);
-        }
-      } else if (guard.kind == ExactTransitionGuardKind::ExprBefore) {
-        ExactOrderRegionExpr before;
-        if (!exact_order_region_expr_satisfied_at_time(
-                plan, guard.subject_id, time_id, builder, &before)) {
-          return false;
-        }
-        branch = exact_order_region_conjoin(branch, before);
-      } else {
-        return false;
-      }
-    }
-    combined =
-        exact_order_region_union(
-            std::move(combined),
-            std::move(branch));
-  }
-
-  *out = std::move(combined);
-  return true;
-}
-
 // A readiness requirement uses the requested tie policy. A blocker only
 // cancels a release if it finished strictly earlier. Negating a condition
 // reverses both the direction and the inclusion of its endpoint.
@@ -571,6 +493,39 @@ inline bool exact_order_region_guard_at_time(
   }
   return exact_order_region_expr_relation(
       plan, guard.subject_id, time_id, before, inclusive, builder, out);
+}
+
+// Readiness is the latest prerequisite. Assign tied maxima to the first
+// prerequisite attaining them, so the branches are disjoint even when they
+// introduce different latent releases.
+inline bool exact_order_region_readiness_transition_at_time(
+    const ExactVariantBuildState &plan,
+    const ExactTransitionGuardSet &readiness,
+    const semantic::Index time_id,
+    ExactOrderRegionBuilder *builder,
+    ExactOrderRegionExpr *out) {
+  const auto &guards = readiness.guards;
+  *out = exact_order_region_zero();
+  for (std::size_t i = 0; i < guards.size(); ++i) {
+    const auto &active = guards[i];
+    ExactOrderRegionExpr branch;
+    if (active.kind == ExactTransitionGuardKind::SourceBefore) {
+      branch = exact_order_region_one();
+      exact_order_region_append_exact(&branch.terms.front(), active.subject_id, time_id);
+    } else if (!exact_order_region_expr_at_time(
+                   plan, active.subject_id, time_id, builder, &branch)) {
+      return false;
+    }
+    for (std::size_t j = 0; j < guards.size(); ++j) {
+      if (i == j) continue;
+      ExactOrderRegionExpr ready;
+      if (!exact_order_region_guard_at_time(
+              plan, guards[j], time_id, builder, &ready, j > i)) return false;
+      branch = exact_order_region_conjoin(branch, ready);
+    }
+    exact_order_region_append_expr(out, std::move(branch));
+  }
+  return true;
 }
 
 inline bool exact_order_region_truth_at_time(
@@ -1082,8 +1037,17 @@ inline bool exact_order_region_competitor_plan_non_win(
   const auto release = target.transition.release_source_id;
   if (std::none_of(competitor.scenarios.begin(), competitor.scenarios.end(),
           [&](const auto &other) { return other.transition.release_source_id == release; })) {
+    // A blocker still pending at the target time cannot have stopped an
+    // earlier competitor. Retain just the reference's survival constraint.
+    auto id = competitor.expr_root;
+    const auto &node = plan.expr_kernels[id];
+    if (node.kind == semantic::ExprKind::Guard &&
+        expr_certainly_not_completed_by_active(plan, target, node.guard_blocker_expr_id))
+      id = node.guard_ref_expr_id;
+    if (plan.expr_kernels[id].kind == semantic::ExprKind::Event)
+      return exact_order_region_monotone_relation(plan, id, observed, false, true, out);
     return exact_order_region_expr_relation_factor(
-        competitor.expr_root, observed, false, true, out);
+        id, observed, false, true, out);
   }
   ExactOrderRegionExpr non_win = exact_order_region_one();
   for (const auto &scenario : competitor.scenarios) {
@@ -1215,6 +1179,9 @@ public:
   }
 
   semantic::Index compile() {
+    const auto independent = independent_product();
+    if (independent != semantic::kInvalidIndex) return independent;
+
     // Partition once, before expanding any outcomes. Observed times are
     // fixed inputs, so only shared sources and latent times connect factors.
     const auto n = factors_.size();
@@ -1255,6 +1222,41 @@ public:
   }
 
 private:
+  // A conjunction of fixed-time observations on distinct absolute clocks
+  // is already a single product. Shared sources and latent times still
+  // require partitioning and projection.
+  semantic::Index independent_product() {
+    using Op = CompiledMathNodeKind;
+    using Atom = ExactRegionAtomKind;
+    std::vector<bool> seen(plan_->program.layout.n_leaves);
+    auto product = exact_order_region_one();
+    auto &atoms = product.terms.front().atoms;
+    atoms.reserve(factors_.size());
+    for (const auto &factor : factors_) {
+      if (factor.region.terms.size() != 1) return semantic::kInvalidIndex;
+      const auto &term = factor.region.terms.front();
+      if (term.impossible || term.sign != 1 || !term.equalities.empty()) return semantic::kInvalidIndex;
+      for (const auto &atom : term.atoms) {
+        const auto source = atom.lhs.id;
+        if (atom.lhs.kind != ExactRegionVarKind::SourceTime ||
+            exact_region_time_is_latent_variable(atom.rhs.id) ||
+            plan_->source_kernels[source].kind != CompiledSourceChannelKernelKind::LeafAbsolute ||
+            seen[source]) return semantic::kInvalidIndex;
+        seen[source] = true;
+        atoms.push_back(atom);
+      }
+    }
+    exact_complexity_observe_region(plan_, product);
+    std::vector<semantic::Index> nodes;
+    nodes.reserve(atoms.size());
+    for (const auto &atom : atoms) {
+      const auto kind = atom.kind == Atom::SourceExact ? Op::SourcePdf :
+                        atom.kind == Atom::SourceUpper ? Op::SourceCdf : Op::SourceSurvival;
+      nodes.push_back(compile_expr_source_node(plan_, kind, atom.lhs.id, atom.rhs.id));
+    }
+    return compiled_math_algebra_node(&plan_->compiled_math, Op::Product, std::move(nodes));
+  }
+
   semantic::Index project(ExactOrderRegionExpr region) {
     region = exact_order_region_minimize_positive_union(
         exact_order_region_simplify(std::move(region)));

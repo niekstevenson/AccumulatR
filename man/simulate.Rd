@@ -24,7 +24,9 @@ complete \code{trials}/\code{racer} blocks in model order. It may supply per-tri
 \code{component} and per-accumulator \code{onset} values. Repeat a component label
 across all rows of its trial; \code{NA} draws a component from the mixture.
 An onset value replaces a fixed onset or adds a nonnegative delay to a
-chained onset; \code{NA} uses the onset specified in the model.}
+chained onset; \code{NA} uses the onset specified in the model. Optional
+\code{LT} and \code{UT} columns specify truncation bounds, and \code{LC} and \code{UC}
+specify censoring bounds. Repeat each bound across its trial.}
 
 \item{seed}{Optional seed passed to \code{\link[=set.seed]{set.seed()}}. If \code{NULL}, use the current
 state of R's random-number generator.}
@@ -38,19 +40,30 @@ output when the model has multiple components. If \code{NULL}, fixed mixtures
 keep the component label and sampled mixtures drop it.}
 }
 \value{
-A data frame with one row per trial and columns \code{trials}, \code{R}, and
+A data frame with one row per retained trial and columns \code{trials}, \code{R}, and
 \code{rt}. A trial with no observed response has \code{R = NA} and \code{rt = NA}.
 If \code{n_outcomes > 1}, additional ordered response pairs such as \code{R2}/\code{rt2}
 are included; unobserved later ranks are \code{NA}.
 }
 \description{
-Generate one trial for each accumulator block in \code{params_df}, using the
+Draw one trial for each accumulator block in \code{params_df}, using the
 model's response rules, timing dependencies, triggers, and mixture weights.
 }
 \details{
 Use the same model to build \code{params_df} and simulate the data.
 Supply valid parameter values and keep the matrix and conditioning table
 in matching row order; simulation does not check their layout or domains.
+
+Truncation discards only finite response times outside \verb{[LT, UT]}.
+Discarded trials are not redrawn. The result keeps the original trial
+numbers and includes the bounds when supplied.
+
+For retained responses below \code{LC} or above \code{UC}, censoring keeps \code{R},
+sets \code{rt = NA} and records \code{missingness = 1} or \code{2}, respectively.
+Both operations use the winning time before a guessing rule hides it.
+Nonresponses, including outcomes mapped to \code{NA}, are always retained
+and never censored. Each draw gets its own censoring code, independent
+of any \code{missingness} column in \code{trial_df}.
 }
 \examples{
 spec <- race_spec()

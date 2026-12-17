@@ -11,7 +11,7 @@ add_accumulator(spec, id, dist, onset = 0)
 
 \item{id}{Label for the accumulator.}
 
-\item{dist}{Distribution family: \code{"lognormal"}, \code{"gamma"}, \code{"exgauss"},
+\item{dist}{Distribution family: \code{"normal"} (conditioned on a positive time), \code{"lognormal"}, \code{"gamma"}, \code{"exgauss"},
 \code{"LBA"}, or \code{"RDM"}. Names are case-insensitive.}
 
 \item{onset}{Start time for the accumulator. This can be a fixed numeric

@@ -17,18 +17,18 @@ namespace detail {
 inline ExactVariantBuildState initialize_exact_variant_plan(
     runtime::ExactEvaluationProgram program,
     const std::size_t n_outcome_codes,
-    ExactComplexityMetrics *complexity_metrics = nullptr) {
+    ExactComplexityMetrics *complexity_metrics = nullptr,
+    const std::vector<semantic::Index> &first_competitors = {}) {
   ExactVariantBuildState build;
   build.program = std::move(program);
   build.complexity_metrics = complexity_metrics;
-  canonicalize_exact_evaluation_program_expressions(&build.program);
   compile_exact_support_context(&build);
   compile_program_source_runtime_fields(&build);
   analyze_aggregate_pool_transition_safety(&build);
   compile_source_kernels(&build);
   compile_exact_expr_kernels(&build);
   compile_shared_trigger_state_table(&build);
-  compile_exact_outcome_transition_scenarios(&build, n_outcome_codes);
+  compile_exact_outcome_transition_scenarios(&build, n_outcome_codes, first_competitors);
   return build;
 }
 
@@ -54,11 +54,14 @@ inline ExactVariantPlan make_exact_variant_plan(
     runtime::ExactEvaluationProgram program,
     const std::size_t n_outcome_codes,
     ExactComplexityMetrics *complexity_metrics = nullptr) {
-  auto build = initialize_exact_variant_plan(std::move(program), n_outcome_codes, complexity_metrics);
+  std::vector<semantic::Index> first_competitors;
+  auto canonical = ExactExprCanonicalizer(program).run(first_competitors);
+  auto build = initialize_exact_variant_plan(std::move(canonical), n_outcome_codes,
+                                             complexity_metrics, first_competitors);
   build.no_response = compile_terminal_no_response_plan(build);
-  auto competitor_plans = compile_target_competitor_plans(&build);
-  build.compiled_outcomes =
-      compile_exact_outcome_plans(&build, competitor_plans);
+  // Later ranks use the original competitors retained in the model geometry.
+  build.compiled_outcomes = compile_exact_outcome_plans(&build, first_competitors.empty()
+      ? build.program.outcome_competitor_expr_roots : first_competitors);
   compile_finite_response_distribution_roots(&build);
   return finish_exact_variant_plan(std::move(build));
 }

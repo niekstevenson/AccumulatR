@@ -63,23 +63,6 @@ struct ExactLaneLeafBatchView {
   double onset_abs_value{0.0};
 };
 
-inline double exact_leaf_q_for_trigger_state(
-    const std::vector<semantic::Index> &leaf_trigger_index,
-    const std::uint8_t *shared_started,
-    const semantic::Index leaf_index,
-    const double fallback) {
-  const auto trigger_index =
-      leaf_trigger_index[static_cast<std::size_t>(leaf_index)];
-  if (trigger_index != semantic::kInvalidIndex) {
-    const auto started =
-        shared_started[static_cast<std::size_t>(trigger_index)];
-    if (started <= 1U) {
-      return started == 1U ? 0.0 : 1.0;
-    }
-  }
-  return fallback;
-}
-
 inline double exact_trigger_lane_q(
     const ObservationLaneBatchView lanes,
     const std::size_t lane,
@@ -181,7 +164,7 @@ public:
         rows,
         active_shared_started_,
         uniform_shared_started_,
-        plan_.leaf_trigger_index[leaf],
+        plan_.leaf_descriptors[leaf].trigger_index,
         nrow_,
         plan_.leaf_descriptors[leaf].onset_abs_value};
   }

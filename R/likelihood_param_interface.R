@@ -45,14 +45,6 @@
   if (length(columns) == 0L) {
     return(data_df)
   }
-  for (column in intersect(.observation_bound_columns, columns)) {
-    value <- data_df[[column]]
-    if ((!is.numeric(value) && !(is.logical(value) && all(is.na(value)))) ||
-        any(is.nan(value))) {
-      stop(sprintf("Observation bound column '%s' must contain numbers or NA", column), call. = FALSE)
-    }
-    data_df[[column]] <- as.numeric(value)
-  }
   if ("missingness" %in% columns) {
     missingness <- data_df$missingness
     if ((!is.numeric(missingness) &&
@@ -66,26 +58,8 @@
     missingness <- rep.int(NA_integer_, nrow(data_df))
   }
 
-  bound <- function(column, default) {
-    if (!column %in% names(data_df)) {
-      return(rep.int(default, nrow(data_df)))
-    }
-    out <- data_df[[column]]
-    out[is.na(out)] <- default
-    out
-  }
-  LT <- bound("LT", 0)
-  UT <- bound("UT", Inf)
-  LC <- bound("LC", 0)
-  UC <- bound("UC", Inf)
-  if (any(LT < 0 | UT < 0 | LC < 0 | UC < 0)) {
-    stop("Observation bounds must be non-negative numbers", call. = FALSE)
-  }
-  if (any(!is.finite(LT)) || any(UT <= LT)) {
-    stop("Truncation bounds require finite LT and UT > LT", call. = FALSE)
-  }
-  active_bounds <- !is.na(missingness) | LT > 0 | is.finite(UT)
-  if (max_rank > 1L && any(active_bounds)) {
+  bounds <- observation_bounds_cpp(data_df, nrow(data_df), max_rank)
+  if (max_rank > 1L && any(!is.na(missingness))) {
     stop("ranked observations do not support censoring or truncation", call. = FALSE)
   }
 
@@ -96,21 +70,20 @@
   }
   lower <- missingness %in% c(1L, 3L)
   upper <- missingness %in% c(2L, 3L)
-  if (any(lower & (LC < LT | LC > UT))) {
+  if (any(lower & bounds$LC < bounds$LT)) {
     stop("Lower-censored observations require LT <= LC <= UT", call. = FALSE)
   }
-  if (any(upper & (UC < LT | UC > UT))) {
+  if (any(upper & bounds$UC > bounds$UT)) {
     stop("Upper-censored observations require LT <= UC <= UT", call. = FALSE)
   }
-  if (any(missingness == 3L & LC > UC, na.rm = TRUE)) {
-    stop("Both-censored observations require LC <= UC", call. = FALSE)
-  }
-
   exact <- !censored & !is.na(rt)
-  if (any(exact & (rt < LT | rt > UT))) {
+  if (any(exact & (rt < bounds$LT | rt > bounds$UT))) {
     stop("Exact RT values must lie inside the truncation window [LT, UT]", call. = FALSE)
   }
-  data_df[.observation_bound_columns] <- list(LT, UT, LC, UC)
+  if (any(exact & (rt < bounds$LC | rt > bounds$UC))) {
+    stop("Exact RT values must lie inside the uncensored window [LC, UC]", call. = FALSE)
+  }
+  data_df[.observation_bound_columns] <- bounds
   data_df$missingness <- missingness
   data_df
 }
@@ -285,7 +258,9 @@
 #' An omitted or `NA` label averages over the model's mixture probabilities.
 #'
 #' **Missing observations.** For single-response models, `R = NA` and `rt = NA`
-#' denote no observed response. A finite `rt` requires a response label.
+#' denote no observed response when there is no censoring code. With a code,
+#' they denote a censored response of unknown identity. A finite `rt` requires
+#' a response label.
 #' A known response with `rt = NA` requires a censoring code or a model with
 #' an observation rule such as `guess` or `map_outcome_to`.
 #'
@@ -295,18 +270,23 @@
 #' ranks must then also be missing. Ranked observations support neither
 #' censoring/truncation nor guessing/remapping rules.
 #'
-#' **Censoring and truncation.** `LT` and `UT` define the observation window.
-#' An active truncation window conditions the likelihood on an observable
-#' response with \eqn{LT \le rt \le UT}. For a censored trial set `rt = NA`
-#' and use:
+#' **Censoring and truncation.** `LT` and `UT` apply only to finite response
+#' times. The likelihood conditions each truncated trial on a response within
+#' \eqn{LT \le rt \le UT} or no observed response. Nonresponses include
+#' outcomes mapped to `NA`. For a known response with a missing time and
+#' no censoring code, the likelihood integrates over the uncensored part
+#' of the truncation window.
+#'
+#' Censoring records a response whose time falls in a known interval.
+#' For a censored trial set `rt = NA` and supply a `missingness` code.
 #' - `missingness = 1` for \eqn{LT \le rt < LC};
 #' - `missingness = 2` for \eqn{UC < rt \le UT};
 #' - `missingness = 3` for the union of those intervals.
 #'
 #' `R` may retain a known response or be `NA`. Uncensored trials use
 #' `missingness = NA`. Missing bounds default to `LT = LC = 0` and
-#' `UC = UT = Inf`. These bounds describe the recorded response time.
-#' Times exactly at `LC` or `UC` remain uncensored.
+#' `UC = UT = Inf`. The windows `[LT, UT]` and `[LC, UC]` must overlap.
+#' Exact times must lie in both windows, including their endpoints.
 #' @examples
 #' spec <- race_spec()
 #' spec <- add_accumulator(spec, "A", "lognormal")

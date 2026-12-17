@@ -46,10 +46,11 @@ inline std::vector<semantic::Index> compile_observation_time_slots(
 inline ExactVariantPlan compile_exact_observation(
     const ExactVariantPlan &model, const std::vector<semantic::Index> &codes) {
   auto build = initialize_exact_variant_plan(*model.geometry, model.outcome_index_by_code.size() - 1U);
-  const auto competitors = compile_target_competitor_plans(&build);
+  const auto &roots = build.program.outcome_expr_root;
+  std::vector<std::vector<ExactCompetitorRegionPlan>> competitors(codes.size());
   ExactOrderRegionBuilder builder;
   std::vector<std::vector<ExactOutcomeRegionBranch>> ranks;
-  std::vector<bool> observed(build.outcomes.size(), false);
+  std::vector<bool> observed(roots.size(), false);
   // At strictly increasing ranks, survival at the last applicable rank
   // implies all earlier survival constraints on the same competitor.
   std::vector<std::size_t> last(build.expr_kernels.size(), 0);
@@ -57,20 +58,21 @@ inline ExactVariantPlan compile_exact_observation(
     const auto target = build.outcome_index_by_code[codes[rank]];
     if (target == semantic::kInvalidIndex) continue;
     observed[target] = true;
-    for (const auto &competitor : competitors[target].competitors) {
+    competitors[rank] = compile_target_competitors(build, target, build.program.outcome_competitor_expr_roots);
+    for (const auto &competitor : competitors[rank]) {
       last[competitor.expr_root] = rank;
     }
   }
   // An observed event rules out globally incompatible alternatives at every rank.
   // This removes redundant competitor histories before their regions are expanded.
-  std::vector<bool> possible(build.outcomes.size(), true);
-  for (std::size_t i = 0; i < build.outcomes.size(); ++i) {
+  std::vector<bool> possible(roots.size(), true);
+  for (std::size_t i = 0; i < roots.size(); ++i) {
     if (observed[i]) continue;
     for (std::size_t j = 0; j < observed.size() && possible[i]; ++j) {
       if (!observed[j]) continue;
       bool overlap = false;
-      for (const auto &a : build.outcomes[i].scenarios) {
-        for (const auto &b : build.outcomes[j].scenarios) {
+      for (const auto &a : build.scenarios_by_expr[roots[i]]) {
+        for (const auto &b : build.scenarios_by_expr[roots[j]]) {
           if (exact_order_region_transitions_overlap(build, a.transition, b.transition, false)) {
             overlap = true;
             break;
@@ -81,19 +83,18 @@ inline ExactVariantPlan compile_exact_observation(
       possible[i] = overlap;
     }
   }
-  std::vector<bool> used(build.outcomes.size(), false);
+  std::vector<bool> used(roots.size(), false);
   for (std::size_t rank = 0; rank < codes.size(); ++rank) {
     const auto target = build.outcome_index_by_code[codes[rank]];
     if (target == semantic::kInvalidIndex || used[target]) {
       ranks.emplace_back();
       break;
     }
-    ExactOutcomeRegionCompileContext context;
-    context.scenarios = build.outcomes[target].scenarios;
-    for (const auto &competitor : competitors[target].competitors) {
+    ExactOutcomeRegionCompileContext context{build.scenarios_by_expr[roots[target]], {}};
+    for (const auto &competitor : competitors[rank]) {
       if (last[competitor.expr_root] != rank) continue;
-      if (std::any_of(competitor.outcome_indices.begin(), competitor.outcome_indices.end(),
-              [&](semantic::Index index) { return observed[index] || !possible[index]; })) continue;
+      const auto index = competitor.outcome_index;
+      if (index != semantic::kInvalidIndex && (observed[index] || !possible[index])) continue;
       context.competitors.push_back(competitor);
     }
     auto &branches = ranks.emplace_back();

@@ -19,19 +19,15 @@ namespace detail {
 
 struct ExactProjectionPlannerState;
 
-struct ExactOutcomePlan {
-  std::vector<ExactSymbolicTransitionScenario> scenarios;
-};
-
 struct ExactCompetitorRegionPlan {
-  semantic::Index expr_root{semantic::kInvalidIndex};
-  bool wins_readiness_ties{false};
-  std::vector<semantic::Index> outcome_indices;
-  std::vector<ExactSymbolicTransitionScenario> scenarios;
+  semantic::Index expr_root;
+  semantic::Index outcome_index;
+  bool wins_readiness_ties;
+  const std::vector<ExactSymbolicTransitionScenario> &scenarios;
 };
 
 struct ExactOutcomeRegionCompileContext {
-  std::vector<ExactSymbolicTransitionScenario> scenarios;
+  const std::vector<ExactSymbolicTransitionScenario> &scenarios;
   std::vector<ExactCompetitorRegionPlan> competitors;
 };
 
@@ -43,8 +39,8 @@ struct ExactCompiledOutcomePlan {
 };
 
 struct ExactTerminalNoResponsePlan {
-  bool direct_leaf_failure_product{false};
-  std::vector<semantic::Index> leaf_indices;
+  bool direct_leaf_race{false};
+  bool guaranteed_completion{false};
 };
 
 struct ExactExprDistributionKey {
@@ -85,7 +81,7 @@ struct ExactSourceProgramCompileKeyHash {
 struct ExactVariantBuildState {
   runtime::ExactEvaluationProgram program;
   std::vector<semantic::Index> outcome_index_by_code;
-  std::vector<ExactOutcomePlan> outcomes;
+  std::vector<std::vector<ExactSymbolicTransitionScenario>> scenarios_by_expr;
   std::vector<ExactCompiledOutcomePlan> compiled_outcomes;
   ExactTerminalNoResponsePlan no_response;
   semantic::Index finite_response_density_root_id{
@@ -123,7 +119,6 @@ struct ExactVariantPlan {
   semantic::Index joint_probability_root_id{semantic::kInvalidIndex};
   std::vector<semantic::Index> observation_time_slots;
   std::vector<runtime::LeafRuntimeDescriptor> leaf_descriptors;
-  std::vector<semantic::Index> leaf_trigger_index;
   semantic::Index expr_count{0};
   std::vector<semantic::Index> outcome_index_by_code;
   std::vector<ExactCompiledOutcomePlan> compiled_outcomes;
@@ -143,10 +138,6 @@ inline ExactVariantPlan finalize_exact_variant_plan(
   ExactVariantPlan plan;
   plan.geometry = std::move(geometry);
   plan.leaf_descriptors = std::move(build.program.leaf_descriptors);
-  plan.leaf_trigger_index.reserve(plan.leaf_descriptors.size());
-  for (const auto &leaf : plan.leaf_descriptors) {
-    plan.leaf_trigger_index.push_back(leaf.trigger_index);
-  }
   plan.expr_count =
       static_cast<semantic::Index>(build.program.expr_kind.size());
   plan.outcome_index_by_code = std::move(build.outcome_index_by_code);

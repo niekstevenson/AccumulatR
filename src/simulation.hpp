@@ -19,7 +19,8 @@ using semantic::ExprKind;
 constexpr double infinity = std::numeric_limits<double>::infinity();
 
 struct Readout {
-  std::vector<std::string> labels;
+  Index label;
+  std::vector<Index> guesses;
   std::vector<double> weights;
   bool missing_rt{false};
 };
@@ -43,9 +44,15 @@ struct Program {
       const Rcpp::List outcome(outcomes[i]);
       const Rcpp::List options(outcome["options"]);
       Readout policy;
+      const auto &mapping = model.outcomes[i].mapping;
+      policy.label = static_cast<Index>(i);
+      if (mapping.maps_to_missing) policy.label = semantic::kInvalidIndex;
+      else if (!mapping.observed_label.empty()) policy.label = outcomes.offset(mapping.observed_label);
       if (options.containsElementNamed("guess") && !Rf_isNull(options["guess"])) {
         const Rcpp::List guess(options["guess"]);
-        policy.labels = Rcpp::as<std::vector<std::string>>(guess["labels"]);
+        const bool mapped = mapping.maps_to_missing || !mapping.observed_label.empty();
+        for (const auto &label : Rcpp::as<std::vector<std::string>>(guess["labels"]))
+          policy.guesses.push_back(mapped ? policy.label : outcomes.offset(label));
         policy.weights = Rcpp::as<std::vector<double>>(guess["weights"]);
         policy.missing_rt = guess.containsElementNamed("rt_policy") &&
             !Rf_isNull(guess["rt_policy"]) &&
@@ -148,7 +155,7 @@ struct Trial {
 
   int sample(const double* params, int stride, int weight_start, int component, const double* onsets) {
     const auto& model = program.model;
-    std::fill(labels.begin(), labels.end(), std::string());
+    std::fill(labels.begin(), labels.end(), semantic::kInvalidIndex);
     std::fill(times.begin(), times.end(), NA_REAL);
     int chosen = 0;
     if (component == NA_INTEGER) {
@@ -187,16 +194,11 @@ struct Trial {
     }
     for (int rank = 0; rank < count; ++rank) {
       const auto winner = candidates[rank];
-      const auto &outcome = model.outcomes[winner];
       const auto &policy = program.readout[winner];
-      std::string label = outcome.label;
-      double time = result(winner).time;
-      if (!policy.weights.empty()) label = policy.labels[choose(policy.weights)];
-      if (policy.missing_rt) time = NA_REAL;
-      if (outcome.mapping.maps_to_missing) continue;
-      if (!outcome.mapping.observed_label.empty()) label = outcome.mapping.observed_label;
-      labels[rank] = std::move(label);
-      times[rank] = time;
+      const Index label = policy.weights.empty() ? policy.label : policy.guesses[choose(policy.weights)];
+      if (label == semantic::kInvalidIndex) continue;
+      labels[rank] = label;
+      times[rank] = policy.missing_rt ? NA_REAL : result(winner).time;
     }
     return chosen;
   }
@@ -336,7 +338,7 @@ struct Trial {
         Rcpp::Named("outcome_candidates") = outcome_candidates);
   }
 
-  std::vector<std::string> labels;
+  std::vector<Index> labels;
   std::vector<double> times;
   const Program &program;
   std::vector<Completion> sources, expressions;

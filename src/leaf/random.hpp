@@ -32,6 +32,8 @@ inline double sample_time(const DistKind kind, const double *row,
                           const std::ptrdiff_t stride) {
   const double p1 = row[0], p2 = row[stride];
   switch (kind) {
+  case DistKind::Normal:
+    return positive_normal(p1, p2);
   case DistKind::Lognormal:
     return R::rlnorm(p1, p2);
   case DistKind::Gamma:

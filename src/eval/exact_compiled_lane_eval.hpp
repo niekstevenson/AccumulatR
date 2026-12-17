@@ -389,6 +389,16 @@ inline void evaluate_compiled_lane_integral_node(
   }
   const bool measured = kernel.density_measure >= 0;
   if (has_infinite_upper && measured) {
+    const auto density = executor->lanes.source_state().leaf_batch(
+        program.source_programs[kernel.density_measure].leaf_index);
+    if (density.trigger_index != semantic::kInvalidIndex) {
+      for (std::size_t i = 0; i < lane_count; ++i) {
+        const auto lane = compiled_frame_lane(lanes, i);
+        const auto source = parent->source_lanes_identity ? lane : parent->source_lanes[lane];
+        if (density.q(source, density.physical_row(source)) == 1.0 && scratch.infinite_integrals[i])
+          scratch.integral_upper[i] = scratch.integral_lower[i];
+      }
+    }
     // A monotone probability factor that is zero at its maximum makes the
     // entire integral zero, regardless of how narrow the PDF is.
     for (std::size_t begin = 0; begin < lane_count; begin += kAdaptiveNodeBatchSize) {
@@ -470,12 +480,16 @@ inline void evaluate_compiled_lane_integral_node(
   const bool reverse_cumulative = node.aux_id != semantic::kInvalidIndex &&
       std::binary_search(kernel.cumulative_times.begin(), kernel.cumulative_times.end(), node.time_id) &&
       !std::binary_search(kernel.cumulative_times.begin(), kernel.cumulative_times.end(), node.aux_id);
-  const bool shared = !has_infinite_upper &&
+  const bool full_support = has_infinite_upper && kernel.translation_invariant &&
+      node.aux_id == semantic::kInvalidIndex && integral_depth == 0 &&
+      std::all_of(scratch.infinite_integrals.begin(), scratch.infinite_integrals.end(),
+                  [](auto infinite) { return infinite != 0; });
+  const bool shared = (!has_infinite_upper || full_support) &&
           lane_count >= kCumulativeMinimumRequests &&
           !kernel.cumulative_leaves.empty()
       ? prepare_cumulative_lanes(plan, kernel, executor->lanes.source_state(),
           *parent, lanes, lane_count, scratch.integral_lower.data(),
-          scratch.integral_upper.data(), reverse_cumulative, &scratch.cumulative)
+          scratch.integral_upper.data(), reverse_cumulative, full_support, &scratch.cumulative)
       : false;
   const double *scales = absolute_scales;
   if (shared && absolute_scales != nullptr) {
@@ -555,7 +569,15 @@ inline void evaluate_compiled_lane_integral_node(
         kAdaptiveAbsoluteTolerance, kAdaptiveRelativeTolerance, scales,
         shared ? scratch.cumulative.absolute_divisors.data() : nullptr, refine, seed);
   }
-  if (shared) {
+  if (shared && full_support) {
+    // All shared requests have the same endpoint, hence no incremental error.
+    for (const auto i : scratch.cumulative.order) {
+      const auto previous = scratch.cumulative.previous[i];
+      if (previous == lane_count) continue;
+      (*out)[i] = (*out)[previous];
+      scratch.adaptive.lanes[i].error = scratch.adaptive.lanes[previous].error;
+    }
+  } else if (shared) {
     finish_cumulative_lanes(lane_count, evaluate, &scratch.adaptive,
         &scratch.cumulative, out, absolute_scales, refine, seed);
   }
@@ -574,7 +596,7 @@ inline void evaluate_compiled_lane_integral_node(
                 : (std::isfinite(value) ? value : 0.0);
     (*out)[request] = value;
     parent->cache_epoch[cache_pos] = parent->cache_current_epoch;
-    parent->cache_estimates[cache_pos] = {value, shared
+    parent->cache_estimates[cache_pos] = {value, shared && !full_support
         ? scratch.cumulative.errors[request] : scratch.adaptive.lanes[request].error};
   }
 }

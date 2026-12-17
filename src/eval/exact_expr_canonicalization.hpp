@@ -29,13 +29,14 @@ public:
     output_.expr_arg_offsets.push_back(0);
   }
 
-  runtime::ExactEvaluationProgram run() {
+  runtime::ExactEvaluationProgram run(std::vector<semantic::Index> &first_competitors) {
     for (auto &root : output_.outcome_expr_root) {
       root = canonicalize(root);
     }
     for (auto &root : output_.outcome_competitor_expr_roots) {
       root = canonicalize(root);
     }
+    simplify_competitors(first_competitors);
     return std::move(output_);
   }
 
@@ -44,6 +45,130 @@ private:
   runtime::ExactEvaluationProgram output_;
   std::vector<semantic::Index> canonical_;
   std::map<std::vector<semantic::Index>, semantic::Index> interned_;
+
+  using Index = semantic::Index;
+  using Kind = semantic::ExprKind;
+  using Order = std::pair<Index, Index>;
+
+  // Only distinct leaf clocks have zero probability of a finite tie.
+  // A pool can share its release with either a member or another pool.
+  bool leaf_event(Index id) const {
+    return output_kind(id) == Kind::Event &&
+        static_cast<semantic::SourceKind>(output_.expr_source_kind[id]) == semantic::SourceKind::Leaf;
+  }
+
+  std::vector<Index> alternatives(Index id) const {
+    if (output_kind(id) != Kind::Or) return {id};
+    return {output_.expr_args.begin() + output_.expr_arg_offsets[id],
+            output_.expr_args.begin() + output_.expr_arg_offsets[id + 1]};
+  }
+
+  // Compute necessary orders once per canonical expression. A conjunction
+  // requires all its children's orders, a disjunction only their intersection.
+  std::vector<std::vector<Order>> required_orders() const {
+    std::vector<std::vector<Order>> orders(output_.expr_kind.size());
+    std::vector<bool> guarded(orders.size());
+    for (auto ref : output_.expr_ref_child)
+      if (ref != semantic::kInvalidIndex) guarded[ref] = true;
+    bool competing = false;
+    for (Index id = 0; id < static_cast<Index>(orders.size()); ++id) {
+      auto &out = orders[id];
+      const auto kind = output_kind(id);
+      if (kind == Kind::Guard) {
+        const auto ref = output_.expr_ref_child[id];
+        out = orders[ref];
+        if (!leaf_event(ref)) continue;
+        for (auto blocker : alternatives(output_.expr_blocker_child[id])) {
+          if (!leaf_event(blocker) || output_.expr_source_index[ref] == output_.expr_source_index[blocker])
+            continue;
+          out.emplace_back(ref, blocker);
+          competing |= guarded[blocker];
+        }
+        std::sort(out.begin(), out.end());
+      } else if (kind == Kind::And || kind == Kind::Or) {
+        const auto start = output_.expr_arg_offsets[id];
+        for (Index j = start; j < output_.expr_arg_offsets[id + 1]; ++j) {
+          const auto &child = orders[output_.expr_args[j]];
+          if (j == start) {
+            out = child;
+          } else if (kind == Kind::And) {
+            out.insert(out.end(), child.begin(), child.end());
+          } else {
+            auto end = std::remove_if(out.begin(), out.end(), [&](auto edge) {
+              return !std::binary_search(child.begin(), child.end(), edge);
+            });
+            out.erase(end, out.end());
+            if (out.empty()) break;
+          }
+        }
+        if (kind == Kind::And) {
+          std::sort(out.begin(), out.end());
+          out.erase(std::unique(out.begin(), out.end()), out.end());
+        }
+      }
+    }
+    // Opposite orders require a clock to act as both reference and blocker.
+    if (!competing) return {};
+    return orders;
+  }
+
+  void simplify_competitors(std::vector<Index> &roots) {
+    const auto &program = output_;
+    if (std::find(program.expr_kind.begin(), program.expr_kind.end(),
+                  static_cast<std::uint8_t>(Kind::Guard)) == program.expr_kind.end()) return;
+    const auto orders = required_orders();
+    if (orders.empty()) return;
+    roots = program.outcome_competitor_expr_roots;
+    for (std::size_t i = 0; i < program.outcome_expr_root.size(); ++i) {
+      const auto &target = orders[program.outcome_expr_root[i]];
+      const auto incompatible = [&](Index id) {
+        for (auto [a, b] : orders[id])
+          if (std::binary_search(target.begin(), target.end(), Order{b, a})) return true;
+        return false;
+      };
+      std::map<std::vector<Index>, std::vector<Index>> races;
+      for (Index pos = program.outcome_competitor_offsets[i];
+           pos < program.outcome_competitor_offsets[i + 1]; ++pos) {
+        auto &root = roots[pos];
+        if (root == semantic::kInvalidIndex) continue;
+        if (!target.empty() && incompatible(root)) {
+          root = semantic::kInvalidIndex;
+          continue;
+        }
+        if (!target.empty() && output_kind(root) == Kind::Or) {
+          auto routes = alternatives(root);
+          const auto keep = std::remove_if(routes.begin(), routes.end(), incompatible);
+          if (keep == routes.end()) continue;
+          routes.erase(keep, routes.end());
+          root = routes.empty() ? semantic::kInvalidIndex : make_disjunction(std::move(routes));
+          if (root == semantic::kInvalidIndex) continue;
+        }
+        if (output_kind(root) != Kind::Guard) continue;
+        const auto ref = program.expr_ref_child[root];
+        if (!leaf_event(ref)) continue;
+        auto race = alternatives(program.expr_blocker_child[root]);
+        race.push_back(ref);
+        normalize_child_set(&race);
+        races[std::move(race)].push_back(pos);
+      }
+      // The earliest member of the same race already beats every other
+      // member. Keep the external blockers and each outcome's tie priority.
+      for (const auto &[race, positions] : races) {
+        if (positions.size() < 2) continue;
+        const auto reference = [&](Index pos) { return program.expr_ref_child[roots[pos]]; };
+        std::vector<Index> refs, external;
+        for (auto pos : positions) refs.push_back(reference(pos));
+        normalize_child_set(&refs);
+        std::set_difference(race.begin(), race.end(), refs.begin(), refs.end(),
+                            std::back_inserter(external));
+        const auto blocker = make_disjunction(std::move(external));
+        for (auto pos : positions) {
+          const auto ref = reference(pos);
+          roots[pos] = output_kind(blocker) == Kind::Impossible ? ref : intern_guard(ref, blocker);
+        }
+      }
+    }
+  }
 
   semantic::Index canonicalize(const semantic::Index expr_id) {
     if (expr_id == semantic::kInvalidIndex ||
@@ -218,6 +343,19 @@ private:
   }
 
   semantic::Index make_disjunction(std::vector<semantic::Index> children) {
+    // Rewrites (in particular a guard on a guarded expression) can introduce
+    // nested minima after the input expressions have already been flattened.
+    for (std::size_t i = 0; i < children.size();) {
+      const auto child = children[i];
+      if (output_kind(child) != Kind::Or) {
+        ++i;
+        continue;
+      }
+      children[i] = children.back();
+      children.pop_back();
+      children.insert(children.end(), output_.expr_args.begin() + output_.expr_arg_offsets[child],
+                      output_.expr_args.begin() + output_.expr_arg_offsets[child + 1]);
+    }
     normalize_child_set(&children);
     if (children.empty()) {
       return intern_constant(semantic::ExprKind::Impossible);
@@ -417,11 +555,6 @@ private:
     return expr_id;
   }
 };
-
-inline void canonicalize_exact_evaluation_program_expressions(
-    runtime::ExactEvaluationProgram *program) {
-  *program = ExactExprCanonicalizer(*program).run();
-}
 
 } // namespace detail
 } // namespace accumulatr::eval

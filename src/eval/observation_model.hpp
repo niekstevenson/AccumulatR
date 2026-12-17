@@ -13,6 +13,7 @@
 
 #include "../compile/project_semantic.hpp"
 #include "../semantic/model.hpp"
+#include "exact_plan_types.hpp"
 
 namespace accumulatr::eval {
 namespace detail {
@@ -71,6 +72,7 @@ struct ObservedBranch {
 
 struct ComponentObservationPlan {
   bool present{false};
+  bool has_hidden_outcomes{false};
   semantic::Index missing_rt_state_offset{semantic::kInvalidIndex};
   std::vector<std::vector<ObservedBranch>> keep_by_code;
   std::vector<std::vector<ObservedBranch>> missing_rt_by_code;
@@ -300,8 +302,14 @@ inline ObservationProbabilityPlan make_missing_rt_probability_plan(
 
 inline ObservationProbabilityPlan make_missing_all_probability_plan(
     const ComponentObservationPlan &component_plan,
-    const bool direct_no_response) {
-  if (direct_no_response) {
+    const ExactTerminalNoResponsePlan &terminal) {
+  if (component_plan.finite_observed_branches.empty()) {
+    return make_constant_observation_plan(ObservationPlanValueKind::Probability, 1.0);
+  }
+  if (terminal.guaranteed_completion) {
+    return make_weighted_probability_plan(component_plan.missing_branches);
+  }
+  if (terminal.direct_leaf_race) {
     if (component_plan.missing_branches.empty()) return make_no_response_probability_plan();
     auto plan = make_weighted_probability_plan(component_plan.missing_branches);
     ObservationPlanOp no_response;
@@ -320,7 +328,8 @@ inline ObservationProbabilityPlan make_missing_all_probability_plan(
 
 inline void compile_component_observation_probability_plans(
     ComponentObservationPlan *component_plan,
-    const bool direct_no_response) {
+    const ExactTerminalNoResponsePlan &terminal) {
+  component_plan->has_hidden_outcomes = !component_plan->missing_branches.empty();
   const auto n_codes = component_plan->keep_by_code.size();
   component_plan->missing_rt_state_offset =
       static_cast<semantic::Index>(n_codes);
@@ -361,7 +370,7 @@ inline void compile_component_observation_probability_plans(
   component_plan->probability_plans_by_state_code[
       static_cast<std::size_t>(missing_all_observation_state_code())] =
           make_missing_all_probability_plan(
-              *component_plan, direct_no_response);
+              *component_plan, terminal);
   component_plan->log_plans_by_state_code[
       static_cast<std::size_t>(missing_all_observation_state_code())] =
           wrap_observation_plan_log(

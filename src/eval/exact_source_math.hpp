@@ -26,6 +26,9 @@ inline DensityWindow leaf_time_window(const CompiledMathSourceProductProgram &so
     return {origin + std::max(0.0, a - z * b),
             origin + right + log_tail * leaf.param(2, row), origin + right};
   }
+  case leaf::DistKind::Normal:
+    return {origin + std::max(0.0, a - z * b),
+            origin + (a < 0.0 ? std::min(z * b, log_tail * b * (b / -a)) : a + z * b)};
   case leaf::DistKind::Lognormal:
     return {origin + std::exp(a - z * b), origin + std::exp(a + z * b)};
   case leaf::DistKind::Gamma: {

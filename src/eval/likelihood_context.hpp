@@ -313,8 +313,7 @@ inline NativeLikelihoodContext build_native_likelihood_context(
     }
     compile_component_observation_probability_plans(
         &ctx.observation_plans_by_component_code[component_code],
-        ctx.exact_plans[static_cast<std::size_t>(variant_index)]
-            .no_response.direct_leaf_failure_product);
+        ctx.exact_plans[static_cast<std::size_t>(variant_index)].no_response);
   }
   ctx.exact_leaf_row_offsets_by_variant =
       make_exact_leaf_row_offsets_by_variant(model, compiled);

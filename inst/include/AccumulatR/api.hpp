@@ -42,7 +42,7 @@ inline PreparedLikelihood *prepare_independent_race(SEXP context, SEXP data, int
 
 // One-trial simulation with reusable storage. The caller owns R's RNGScope;
 // use independent processes, not worker threads, for parallel simulation.
-enum class SimulationDistribution { Lognormal = 0, Gamma = 1, Exgauss = 2, LBA = 3, RDM = 4 };
+enum class SimulationDistribution { Lognormal = 0, Gamma = 1, Exgauss = 2, LBA = 3, RDM = 4, Normal = 5 };
 struct SimulationAPI {
   void* (*prepare)(SEXP prep);
   void (*destroy)(void*);

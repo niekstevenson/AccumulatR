@@ -105,14 +105,14 @@ testthat::test_that("known censored responses combine every mapped outcome", {
     function(t) winner_density(t, "right") +
       0.8 * winner_density(t, "timeout"),
     0.4,
-    30,
+    Inf,
     rel.tol = 1e-12
   )$value
 
   testthat::expect_equal(observed, log(expected), tolerance = 1e-9)
 })
 
-testthat::test_that("unknown censoring and truncation use observable responses", {
+testthat::test_that("censoring requires a response and truncation retains mapped nonresponses", {
   model <- race_spec() |>
     add_accumulator("A", "lognormal") |>
     add_accumulator("B", "lognormal") |>
@@ -152,7 +152,9 @@ testthat::test_that("unknown censoring and truncation use observable responses",
       dlnorm(t, pars[["B.m"]], pars[["B.s"]]) * s_a * s_h
   }
   numerator_1 <- integrate(observable_density, 0, 0.5, rel.tol = 1e-12)$value
-  denominator_2 <- integrate(observable_density, 0.2, 0.8, rel.tol = 1e-12)$value
+  denominator_2 <- 1 -
+    integrate(observable_density, 0, 0.2, rel.tol = 1e-12)$value -
+    integrate(observable_density, 0.8, Inf, rel.tol = 1e-12)$value
   numerator_2 <- dlnorm(0.35, pars[["A.m"]], pars[["A.s"]]) *
     plnorm(0.35, pars[["B.m"]], pars[["B.s"]], lower.tail = FALSE) *
     plnorm(0.35, pars[["hidden.m"]], pars[["hidden.s"]], lower.tail = FALSE)
@@ -164,7 +166,7 @@ testthat::test_that("unknown censoring and truncation use observable responses",
   )
 })
 
-testthat::test_that("only selected-outcome integration uses the EMC time limit", {
+testthat::test_that("known and unknown responses use the full upper tail", {
   model <- race_spec() |>
     add_accumulator("A", "lba") |>
     add_accumulator("B", "lba") |>
@@ -196,7 +198,7 @@ testthat::test_that("only selected-outcome integration uses the EMC time limit",
           (1 - lba_cdf_ref(t, 1.5, 1, 0.4, 1))
       },
       0.5,
-      30,
+      Inf,
       rel.tol = 1e-11
     )$value,
     (1 - lba_cdf_ref(0.5, 2, 1, 0.5, 1)) *

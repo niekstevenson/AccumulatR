@@ -21,7 +21,11 @@ make_simulation_context_cpp <- function() {
     .Call(`_AccumulatR_make_simulation_context_cpp`)
 }
 
-simulate_cpp <- function(prep, context, parameters, component, onset, keep_detail, keep_component) {
-    .Call(`_AccumulatR_simulate_cpp`, prep, context, parameters, component, onset, keep_detail, keep_component)
+observation_bounds_cpp <- function(data, n_trials, max_rank, rows_per_trial = 1L) {
+    .Call(`_AccumulatR_observation_bounds_cpp`, data, n_trials, max_rank, rows_per_trial)
+}
+
+simulate_cpp <- function(prep, context, parameters, component, onset, keep_detail, keep_component, trial_df) {
+    .Call(`_AccumulatR_simulate_cpp`, prep, context, parameters, component, onset, keep_detail, keep_component, trial_df)
 }
 

@@ -21,7 +21,6 @@ struct ExactStepLaneWorkspace {
       : executor(plan.compiled_math),
         source_state(plan, kExactLaneTileSize) {
     step_inputs.reserve(kExactLaneTileSize);
-    input_weights.reserve(kExactLaneTileSize);
     executor.lanes.set_source_state(&source_state);
   }
 
@@ -96,7 +95,6 @@ struct ExactStepLaneWorkspace {
   ExactLaneSourceState source_state;
   std::vector<double> root_values;
   std::vector<ExactStepLaneInput> step_inputs;
-  std::vector<double> input_weights;
   std::vector<double> trigger_weights;
   std::vector<double> input_values;
   std::vector<double> terminal_times;

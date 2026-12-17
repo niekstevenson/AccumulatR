@@ -145,6 +145,11 @@ inline void source_lane_leaf_program(
         source_program, workspace, frame, lanes, count,
         elapsed_time, leaf_batch, out);
     break;
+  case leaf::DistKind::Normal:
+    source_lane_leaf_program_kind<leaf::DistKind::Normal>(
+        source_program, workspace, frame, lanes, count,
+        elapsed_time, leaf_batch, out);
+    break;
   case leaf::DistKind::Gamma:
     source_lane_leaf_program_kind<leaf::DistKind::Gamma>(
         source_program, workspace, frame, lanes, count,

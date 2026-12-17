@@ -162,6 +162,13 @@ inline void compile_cumulative_integral_dependencies(ExactVariantBuildState *pla
     }
     if (densities != 1) kernel.density_measure = semantic::kInvalidIndex;
     if (kernel.density_measure >= 0) {
+      // For a pure ordering of absolute clocks, only relative onsets
+      // matter when integrating over the full support.
+      kernel.translation_invariant = std::all_of(factors.begin(), factors.end(), [&](const auto &op) {
+        return op.time_id == kernel.bind_time_id && op.time_cap_id < 0 &&
+            program->source_programs[op.source_product_program_id].kind ==
+                CompiledMathSourceProductProgramKind::LeafAbsolute;
+      });
       kernel.density_factors.offset = program->source_product_ops.size();
       kernel.density_factors.size = factors.size();
       program->source_product_ops.insert(program->source_product_ops.end(), factors.begin(), factors.end());

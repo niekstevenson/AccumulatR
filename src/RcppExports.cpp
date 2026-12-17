@@ -69,9 +69,22 @@ BEGIN_RCPP
     return rcpp_result_gen;
 END_RCPP
 }
+// observation_bounds_cpp
+Rcpp::List observation_bounds_cpp(Rcpp::List data, int n_trials, int max_rank, int rows_per_trial);
+RcppExport SEXP _AccumulatR_observation_bounds_cpp(SEXP dataSEXP, SEXP n_trialsSEXP, SEXP max_rankSEXP, SEXP rows_per_trialSEXP) {
+BEGIN_RCPP
+    Rcpp::RObject rcpp_result_gen;
+    Rcpp::traits::input_parameter< Rcpp::List >::type data(dataSEXP);
+    Rcpp::traits::input_parameter< int >::type n_trials(n_trialsSEXP);
+    Rcpp::traits::input_parameter< int >::type max_rank(max_rankSEXP);
+    Rcpp::traits::input_parameter< int >::type rows_per_trial(rows_per_trialSEXP);
+    rcpp_result_gen = Rcpp::wrap(observation_bounds_cpp(data, n_trials, max_rank, rows_per_trial));
+    return rcpp_result_gen;
+END_RCPP
+}
 // simulate_cpp
-SEXP simulate_cpp(SEXP prep, SEXP context, SEXP parameters, SEXP component, SEXP onset, const bool keep_detail, const bool keep_component);
-RcppExport SEXP _AccumulatR_simulate_cpp(SEXP prepSEXP, SEXP contextSEXP, SEXP parametersSEXP, SEXP componentSEXP, SEXP onsetSEXP, SEXP keep_detailSEXP, SEXP keep_componentSEXP) {
+SEXP simulate_cpp(SEXP prep, SEXP context, SEXP parameters, SEXP component, SEXP onset, const bool keep_detail, const bool keep_component, SEXP trial_df);
+RcppExport SEXP _AccumulatR_simulate_cpp(SEXP prepSEXP, SEXP contextSEXP, SEXP parametersSEXP, SEXP componentSEXP, SEXP onsetSEXP, SEXP keep_detailSEXP, SEXP keep_componentSEXP, SEXP trial_dfSEXP) {
 BEGIN_RCPP
     Rcpp::RObject rcpp_result_gen;
     Rcpp::RNGScope rcpp_rngScope_gen;
@@ -82,7 +95,8 @@ BEGIN_RCPP
     Rcpp::traits::input_parameter< SEXP >::type onset(onsetSEXP);
     Rcpp::traits::input_parameter< const bool >::type keep_detail(keep_detailSEXP);
     Rcpp::traits::input_parameter< const bool >::type keep_component(keep_componentSEXP);
-    rcpp_result_gen = Rcpp::wrap(simulate_cpp(prep, context, parameters, component, onset, keep_detail, keep_component));
+    Rcpp::traits::input_parameter< SEXP >::type trial_df(trial_dfSEXP);
+    rcpp_result_gen = Rcpp::wrap(simulate_cpp(prep, context, parameters, component, onset, keep_detail, keep_component, trial_df));
     return rcpp_result_gen;
 END_RCPP
 }
@@ -93,7 +107,8 @@ static const R_CallMethodDef CallEntries[] = {
     {"_AccumulatR_semantic_loglik_context_cpp", (DL_FUNC) &_AccumulatR_semantic_loglik_context_cpp, 5},
     {"_AccumulatR_semantic_response_probabilities_context_cpp", (DL_FUNC) &_AccumulatR_semantic_response_probabilities_context_cpp, 2},
     {"_AccumulatR_make_simulation_context_cpp", (DL_FUNC) &_AccumulatR_make_simulation_context_cpp, 0},
-    {"_AccumulatR_simulate_cpp", (DL_FUNC) &_AccumulatR_simulate_cpp, 7},
+    {"_AccumulatR_observation_bounds_cpp", (DL_FUNC) &_AccumulatR_observation_bounds_cpp, 4},
+    {"_AccumulatR_simulate_cpp", (DL_FUNC) &_AccumulatR_simulate_cpp, 8},
     {NULL, NULL, 0}
 };
 

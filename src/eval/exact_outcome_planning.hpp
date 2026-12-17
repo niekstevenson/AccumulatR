@@ -11,85 +11,199 @@
 namespace accumulatr::eval {
 namespace detail {
 
-inline semantic::Index exact_terminal_leaf_release(
-    const ExactVariantBuildState &plan,
-    const ExactSymbolicTransitionScenario &scenario) {
-  const auto source_id =
-      scenario.transition.release_source_id;
-  if (source_id == semantic::kInvalidIndex ||
-      source_id >= plan.program.layout.n_leaves ||
-      plan.source_count != plan.program.layout.n_leaves) {
-    return semantic::kInvalidIndex;
+// The first finite leaf wins whenever every leaf has an immediate route
+// whose only conditions are that other leaves have not finished earlier.
+inline bool first_leaf_always_wins(const ExactVariantBuildState &plan) {
+  const auto n = plan.program.layout.n_leaves;
+  if (n == 0 || plan.source_count != n) return false;
+  std::vector<bool> covered(n);
+  for (const auto root : plan.program.outcome_expr_root) {
+    for (const auto &scenario : plan.scenarios_by_expr[root]) {
+      const auto &t = scenario.transition;
+      if (t.readiness.empty() && t.source_order_facts.empty() &&
+          plan.source_kernels[t.release_source_id].kind == CompiledSourceChannelKernelKind::LeafAbsolute &&
+          std::all_of(t.guards.guards.begin(), t.guards.guards.end(), [](const auto &guard) {
+            return guard.kind == ExactTransitionGuardKind::SourceAfter;
+          })) {
+        covered[t.release_source_id] = true;
+      }
+    }
   }
-  if (!scenario.transition.readiness.empty() ||
-      !scenario.transition.guards.empty() ||
-      !scenario.transition.source_order_facts.empty()) {
-    return semantic::kInvalidIndex;
+  return std::all_of(covered.begin(), covered.end(), [](bool value) { return value; });
+}
+
+inline bool guaranteed_outcome_completion(const ExactVariantBuildState &plan) {
+  using semantic::ExprKind;
+  using semantic::Index;
+  // Ordered so conjunction takes the minimum and disjunction the maximum.
+  enum Completion : std::uint8_t { Never, Maybe, Always, Unset };
+  const auto &program = plan.program;
+  const auto &table = plan.trigger_state_table;
+  std::vector<Completion> sources(plan.source_count);
+  std::vector<Completion> expressions(plan.expr_kernels.size());
+
+  // Different outcomes may guarantee completion in different trigger states.
+  for (const auto &state : table.states) {
+    std::fill(sources.begin(), sources.end(), Unset);
+    const auto source = [&](auto &&self, Index id) -> Completion {
+      auto &result = sources[id];
+      if (result != Unset) return result;
+      const auto &kernel = plan.source_kernels[id];
+      if (kernel.kind == CompiledSourceChannelKernelKind::PoolKOfN) {
+        Index certain = 0, possible = 0;
+        for (Index j = 0; j < kernel.pool_member_count; ++j) {
+          const auto member = program.pool_member_source_ids[kernel.pool_member_offset + j];
+          const auto status = self(self, member);
+          certain += status == Always;
+          possible += status != Never;
+        }
+        result = certain >= kernel.pool_k ? Always : possible < kernel.pool_k ? Never : Maybe;
+      } else {
+        const auto trigger = program.leaf_descriptors[id].trigger_index;
+        const auto started = trigger == semantic::kInvalidIndex ? 1U :
+            table.shared_started_values[state.shared_started_offset + trigger];
+        // Independent triggers are marginalized, so either start is possible.
+        result = started == 1U ? Always : started == 0U ? Never : Maybe;
+        if (kernel.kind == CompiledSourceChannelKernelKind::LeafOnsetConvolution) {
+          result = std::min(result, self(self, kernel.onset_source_id));
+        }
+      }
+      return result;
+    };
+
+    // Under the hypothesis that no outcome finishes, a failed guard
+    // implies blocker <= reference (including when both are absent).
+    std::vector<bool> absent(expressions.size());
+    std::vector<std::vector<Index>> blockers(expressions.size());
+    const auto precedes = [&](Index a, Index b) {
+      const auto &required = blockers[b];
+      return std::find(required.begin(), required.end(), a) != required.end();
+    };
+    for (auto root : program.outcome_expr_root) absent[root] = true;
+    for (;;) {
+      for (std::size_t i = 0; i < plan.expr_kernels.size(); ++i) {
+        const auto &node = plan.expr_kernels[i];
+        auto &result = expressions[i];
+        switch (node.kind) {
+        case ExprKind::Event:
+          result = source(source, node.event_source_id);
+          break;
+        case ExprKind::And:
+        case ExprKind::Or: {
+          const bool all = node.kind == ExprKind::And;
+          result = all ? Always : Never;
+          for (Index j = 0; j < node.children.size; ++j) {
+            const auto child = expressions[program.expr_args[node.children.offset + j]];
+            result = all ? std::min(result, child) : std::max(result, child);
+          }
+          break;
+        }
+        case ExprKind::Guard:
+          // A possible blocker leaves the finishing order unresolved.
+          result = expressions[node.guard_ref_expr_id];
+          if (expressions[node.guard_blocker_expr_id] != Never &&
+              !precedes(node.guard_ref_expr_id, node.guard_blocker_expr_id))
+            result = std::min(result, Maybe);
+          break;
+        case ExprKind::Impossible:
+          result = Never;
+          break;
+        case ExprKind::Not:
+        case ExprKind::TrueExpr:
+          // A condition alone supplies no finite release time.
+          result = Maybe;
+          break;
+        }
+      }
+      // Propagate absence down disjunctions and through conjunctions
+      // with just one unresolved requirement. Never branch on an order.
+      bool contradiction = false;
+      bool added_order = false;
+      for (Index i = static_cast<Index>(expressions.size()); i-- > 0;) {
+        if (!absent[i] || expressions[i] == Never) continue;
+        if (expressions[i] == Always) {
+          contradiction = true;
+          break;
+        }
+        const auto &node = plan.expr_kernels[i];
+        if (node.kind == ExprKind::Guard && node.has_completion) {
+          const auto ref = node.guard_ref_expr_id, blocker = node.guard_blocker_expr_id;
+          if (expressions[blocker] == Never || precedes(ref, blocker)) {
+            absent[ref] = true;
+          } else if (!precedes(blocker, ref)) {
+            blockers[ref].push_back(blocker);
+            added_order = true;
+          }
+        } else if (node.kind == ExprKind::And || node.kind == ExprKind::Or) {
+          Index unresolved = semantic::kInvalidIndex;
+          for (Index j = 0; j < node.children.size; ++j) {
+            const auto child = program.expr_args[node.children.offset + j];
+            if (node.kind == ExprKind::Or) absent[child] = true;
+            else if (expressions[child] != Always) {
+              if (unresolved != semantic::kInvalidIndex) {
+                unresolved = semantic::kInvalidIndex;
+                break;
+              }
+              unresolved = child;
+            }
+          }
+          if (unresolved != semantic::kInvalidIndex) absent[unresolved] = true;
+        }
+      }
+      if (contradiction) break;
+      if (added_order) continue;
+
+      // Every finite reference of a failed guard needs a strictly earlier
+      // blocker. Start with no releases and admit only reachable events.
+      // A cycle cannot supply its own first event, even with shared blockers.
+      std::vector<bool> reachable(expressions.size());
+      bool changed;
+      do {
+        changed = false;
+        for (Index i = 0; i < static_cast<Index>(expressions.size()); ++i) {
+          if (reachable[i] || absent[i] || expressions[i] == Never) continue;
+          if (std::any_of(blockers[i].begin(), blockers[i].end(),
+                          [&](Index blocker) { return !reachable[blocker]; })) continue;
+          const auto &node = plan.expr_kernels[i];
+          if (node.kind == ExprKind::Guard && !reachable[node.guard_ref_expr_id]) continue;
+          if (node.kind == ExprKind::And || node.kind == ExprKind::Or) {
+            const auto start = program.expr_args.begin() + node.children.offset;
+            const auto end = start + node.children.size;
+            const auto ready = [&](Index child) { return reachable[child]; };
+            if (node.kind == ExprKind::And ? !std::all_of(start, end, ready)
+                                           : !std::any_of(start, end, ready)) continue;
+          }
+          reachable[i] = changed = true;
+        }
+      } while (changed);
+      for (std::size_t i = 0; i < expressions.size(); ++i)
+        if (!reachable[i] && expressions[i] == Always) contradiction = true;
+      if (!contradiction) return false;
+      break;
+    }
   }
-  const auto &relations = scenario.transition.relation_template;
-  if (!relations.empty() &&
-      !(relations.source_ids.size() == 1U &&
-        relations.relations.size() == 1U &&
-        relations.source_ids.front() == source_id &&
-        relations.relations.front() == ExactRelation::At)) {
-    return semantic::kInvalidIndex;
-  }
-  return source_id;
+  return true;
 }
 
 inline ExactTerminalNoResponsePlan compile_terminal_no_response_plan(
     const ExactVariantBuildState &plan) {
-  ExactTerminalNoResponsePlan no_response;
-  const auto leaf_count = plan.program.layout.n_leaves;
-  if (leaf_count <= 0 ||
-      plan.source_count != leaf_count ||
-      plan.outcomes.empty()) {
-    return no_response;
+  if (first_leaf_always_wins(plan)) {
+    const auto &leaves = plan.program.leaf_descriptors;
+    return {true, std::any_of(leaves.begin(), leaves.end(), [](const auto &leaf) {
+      return leaf.trigger_index == semantic::kInvalidIndex;
+    })};
   }
-
-  std::vector<std::uint8_t> covered(static_cast<std::size_t>(leaf_count), 0U);
-  for (const auto &outcome : plan.outcomes) {
-    if (outcome.scenarios.size() != 1U) {
-      return ExactTerminalNoResponsePlan{};
-    }
-    const auto leaf_index =
-        exact_terminal_leaf_release(plan, outcome.scenarios.front());
-    if (leaf_index == semantic::kInvalidIndex) {
-      return ExactTerminalNoResponsePlan{};
-    }
-    const auto pos = static_cast<std::size_t>(leaf_index);
-    if (covered[pos] != 0U) {
-      return ExactTerminalNoResponsePlan{};
-    }
-    covered[pos] = 1U;
-  }
-
-  no_response.leaf_indices.reserve(covered.size());
-  for (std::size_t i = 0; i < covered.size(); ++i) {
-    if (covered[i] == 0U) {
-      return ExactTerminalNoResponsePlan{};
-    }
-    no_response.leaf_indices.push_back(static_cast<semantic::Index>(i));
-  }
-  no_response.direct_leaf_failure_product = true;
-  return no_response;
+  return {false, guaranteed_outcome_completion(plan)};
 }
 
 inline semantic::Index compile_outcome_probability_root(
     ExactVariantBuildState *plan,
     const ExactOutcomeRegionCompileContext &outcome_context) {
-  if (outcome_context.scenarios.empty()) {
-    return compiled_math_make_root(
-        &plan->compiled_math,
-        compiled_math_constant(&plan->compiled_math, 0.0));
-  }
   std::vector<semantic::Index> scenario_nodes;
   scenario_nodes.reserve(outcome_context.scenarios.size());
-  for (const auto &scenario : outcome_context.scenarios) {
-    scenario_nodes.push_back(
-        compiled_math_root_node_id(
-            plan->compiled_math,
-            scenario.probability_root_id));
+  for (std::size_t i = 0; i < outcome_context.scenarios.size(); ++i) {
+    const auto root = exact_order_region_probability_root(plan, outcome_context, i);
+    scenario_nodes.push_back(compiled_math_root_node_id(plan->compiled_math, root));
   }
   return compiled_math_make_root(
       &plan->compiled_math,
@@ -105,10 +219,10 @@ inline void compile_finite_response_distribution_roots(
   if (plan->compiled_outcomes.empty()) {
     return;
   }
-  if (plan->no_response.direct_leaf_failure_product) {
+  if (plan->no_response.direct_leaf_race) {
     std::vector<semantic::Index> survival_nodes;
-    survival_nodes.reserve(plan->no_response.leaf_indices.size());
-    for (const auto leaf : plan->no_response.leaf_indices) {
+    survival_nodes.reserve(plan->program.layout.n_leaves);
+    for (semantic::Index leaf = 0; leaf < plan->program.layout.n_leaves; ++leaf) {
       survival_nodes.push_back(compile_expr_source_node(
           plan,
           CompiledMathNodeKind::SourceSurvival,
@@ -140,26 +254,14 @@ inline void compile_finite_response_distribution_roots(
 
 inline std::vector<ExactCompiledOutcomePlan> compile_exact_outcome_plans(
     ExactVariantBuildState *plan,
-    const std::vector<ExactTargetCompetitorPlan> &competitor_plans) {
-  const ExactVariantBuildState &plan_ref = *plan;
+    const std::vector<semantic::Index> &competitor_roots) {
+  const auto &roots = plan->program.outcome_expr_root;
   std::vector<ExactCompiledOutcomePlan> compiled_outcomes;
-  compiled_outcomes.reserve(plan_ref.outcomes.size());
-
-  for (semantic::Index target_idx = 0;
-       target_idx < static_cast<semantic::Index>(plan_ref.outcomes.size());
-       ++target_idx) {
-    const auto target_pos = static_cast<std::size_t>(target_idx);
-    const auto &outcome = plan_ref.outcomes[target_pos];
-    const auto &competitor_plan = competitor_plans[target_pos];
-
-    ExactOutcomeRegionCompileContext compile_context;
-    compile_context.scenarios = outcome.scenarios;
-    compile_context.competitors = competitor_plan.competitors;
-
-    for (std::size_t i = 0; i < compile_context.scenarios.size(); ++i) {
-      compile_context.scenarios[i].probability_root_id =
-          exact_order_region_probability_root(plan, compile_context, i);
-    }
+  compiled_outcomes.reserve(roots.size());
+  for (semantic::Index target = 0; target < static_cast<semantic::Index>(roots.size()); ++target) {
+    ExactOutcomeRegionCompileContext compile_context{
+        plan->scenarios_by_expr[roots[target]],
+        compile_target_competitors(*plan, target, competitor_roots)};
     ExactCompiledOutcomePlan compiled_outcome;
     compiled_outcome.total_probability_root_id =
         compile_outcome_probability_root(plan, compile_context);

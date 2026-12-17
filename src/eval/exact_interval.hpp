@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <numeric>
 #include <vector>
 
 #include "exact_adaptive.hpp"
@@ -14,16 +15,14 @@
 namespace accumulatr::eval {
 namespace detail {
 
-inline constexpr double kExactResponseTimeLimit = 30.0;
-
 struct ExactOutcomeTerm {
   semantic::Index target{semantic::kInvalidIndex};
   double weight{1.0};
 };
 
 enum class ExactResponseMeasure : std::uint8_t {
-  SelectedResponse = 0,
-  ObservableResponses = 1
+  Interval,
+  Survival
 };
 
 struct ExactIntervalLaneWorkspace {
@@ -224,7 +223,6 @@ inline void integrate_response_lanes(
     const ObservationLaneBatchView lanes,
     const double *lower,
     const double *upper,
-    const bool transform_infinite_tail,
     Density density, ExactStepLaneWorkspace *exact_workspace,
     ExactIntervalLaneWorkspace *workspace,
     std::vector<double> *out) {
@@ -232,19 +230,15 @@ inline void integrate_response_lanes(
   workspace->upper.resize(lanes.size);
   bool has_infinite_upper = false;
   for (std::size_t lane = 0U; lane < lanes.size; ++lane) {
-    const double lo = std::isfinite(lower[lane]) ? std::max(0.0, lower[lane])
-                                                 : 0.0;
-    if (transform_infinite_tail &&
-        upper[lane] == std::numeric_limits<double>::infinity() &&
-        upper[lane] > lower[lane]) {
+    if (!(upper[lane] > lower[lane])) {
+      workspace->lower[lane] = workspace->upper[lane] = 0.0;
+    } else if (upper[lane] == std::numeric_limits<double>::infinity()) {
       has_infinite_upper = true;
       workspace->lower[lane] = 0.0;
       workspace->upper[lane] = 1.0;
     } else {
-      const double hi = upper[lane] == std::numeric_limits<double>::infinity()
-                            ? kExactResponseTimeLimit : upper[lane];
-      workspace->lower[lane] = lo;
-      workspace->upper[lane] = hi > lo ? hi : lo;
+      workspace->lower[lane] = lower[lane];
+      workspace->upper[lane] = upper[lane];
     }
   }
   if (!exact_has_single_unweighted_trigger_state(plan)) {
@@ -261,11 +255,8 @@ inline void integrate_response_lanes(
         const auto source = source_lanes[position];
         if (upper[source] == std::numeric_limits<double>::infinity()) {
           const double remaining = 1.0 - times[position];
-          const double origin = std::isfinite(lower[source])
-                                    ? std::max(0.0, lower[source])
-                                    : 0.0;
           workspace->mapped_times[position] =
-              origin + times[position] / remaining;
+              lower[source] + times[position] / remaining;
         } else {
           workspace->mapped_times[position] = times[position];
         }
@@ -292,7 +283,7 @@ inline void integrate_response_lanes(
     split_adaptive_panels(work, [&](const auto &panel, auto &points) {
       const auto i = panel.lane;
       const double origin = has_infinite_upper && upper[i] == std::numeric_limits<double>::infinity()
-          ? std::max(0.0, lower[i]) : -std::numeric_limits<double>::infinity();
+          ? lower[i] : -std::numeric_limits<double>::infinity();
       for (const auto id : program.time_sources)
         add_source_knots(program, id, &exact_workspace->executor.lanes, frame, i, panel, points, origin);
     });
@@ -309,20 +300,6 @@ inline void integrate_response_lanes(
   }
 }
 
-inline void exact_finite_response_probability_between_lanes(
-    const ExactVariantPlan &plan,
-    const ObservationLaneBatchView lanes,
-    const double *lower,
-    const double *upper,
-    ExactStepLaneWorkspace *exact_workspace,
-    ExactIntervalLaneWorkspace *workspace,
-    std::vector<double> *out) {
-  const auto density = [&](const double *t, const std::size_t *indices, std::size_t n, double *v) {
-    exact_finite_response_density_mapped_lanes(plan, lanes, t, indices, n, exact_workspace, workspace, v);
-  };
-  integrate_response_lanes(plan, lanes, lower, upper, true, density, exact_workspace, workspace, out);
-}
-
 inline void exact_any_response_probability_between_lanes(
     const ExactVariantPlan &plan,
     const ObservationLaneBatchView lanes,
@@ -331,13 +308,6 @@ inline void exact_any_response_probability_between_lanes(
     ExactStepLaneWorkspace *exact_workspace,
     ExactIntervalLaneWorkspace *workspace,
     std::vector<double> *out) {
-  const bool direct_terminal =
-      plan.no_response.direct_leaf_failure_product;
-  if (!direct_terminal) {
-    exact_finite_response_probability_between_lanes(
-        plan, lanes, lower, upper, exact_workspace, workspace, out);
-    return;
-  }
   out->assign(lanes.size, 0.0);
   workspace->endpoint_times.clear();
   workspace->endpoint_lanes.clear();
@@ -368,8 +338,9 @@ inline void exact_any_response_probability_between_lanes(
   exact_response_survival_endpoints(
       plan, lanes, exact_workspace, workspace);
   if (needs_terminal) {
+    workspace->terminal_values.resize(lanes.size);
     exact_terminal_no_response_probability_lanes(
-        plan, lanes, exact_workspace, &workspace->terminal_values);
+        plan, lanes, workspace->terminal_values.data());
   }
   const auto absent = std::numeric_limits<std::size_t>::max();
   for (std::size_t lane = 0U; lane < lanes.size; ++lane) {
@@ -465,26 +436,6 @@ inline void exact_weighted_outcome_density_mapped_lanes(
   }
 }
 
-inline void exact_integrated_outcome_probability_between_lanes(
-    const ExactVariantPlan &plan,
-    const ObservationLaneBatchView lanes,
-    const std::vector<ExactOutcomeTerm> &terms,
-    const double *lower,
-    const double *upper,
-    const bool transform_infinite_tail,
-    ExactStepLaneWorkspace *exact_workspace,
-    ExactIntervalLaneWorkspace *workspace,
-    std::vector<double> *out) {
-  if (terms.empty()) {
-    out->assign(lanes.size, 0.0);
-    return;
-  }
-  const auto density = [&](const double *t, const std::size_t *indices, std::size_t n, double *v) {
-    exact_weighted_outcome_density_mapped_lanes(plan, lanes, terms, t, indices, n, exact_workspace, workspace, v);
-  };
-  integrate_response_lanes(plan, lanes, lower, upper, transform_infinite_tail, density, exact_workspace, workspace, out);
-}
-
 inline void exact_response_probability_between_lanes(
     const ExactVariantPlan &plan,
     const ExactResponseMeasure measure,
@@ -496,11 +447,20 @@ inline void exact_response_probability_between_lanes(
     ExactStepLaneWorkspace *exact_workspace,
     ExactIntervalLaneWorkspace *workspace,
     std::vector<double> *out) {
-  const bool all_responses = measure == ExactResponseMeasure::ObservableResponses &&
-                            complete_outcome_partition;
-  // Direct survival endpoints are already cheap batched operations. Group only
-  // requests that otherwise repeat a numerical probability integral.
-  if (all_responses && plan.no_response.direct_leaf_failure_product) {
+  if (terms.empty()) {
+    out->assign(lanes.size, 0.0);
+    return;
+  }
+  if (measure == ExactResponseMeasure::Survival) {
+    workspace->endpoint_times.assign(lower, lower + lanes.size);
+    workspace->endpoint_lanes.resize(lanes.size);
+    std::iota(workspace->endpoint_lanes.begin(), workspace->endpoint_lanes.end(), 0U);
+    exact_response_survival_endpoints(plan, lanes, exact_workspace, workspace);
+    out->swap(workspace->endpoint_values);
+    return;
+  }
+  // Group only requests that otherwise repeat a numerical probability integral.
+  if (complete_outcome_partition && plan.no_response.direct_leaf_race) {
     exact_any_response_probability_between_lanes(
         plan, lanes, lower, upper, exact_workspace, workspace, out);
     return;
@@ -510,21 +470,14 @@ inline void exact_response_probability_between_lanes(
     lower = workspace->probability_groups.lower_bounds.data();
     upper = workspace->probability_groups.upper_bounds.data();
   }
-  if (all_responses) {
-    exact_finite_response_probability_between_lanes(
-        plan, unique, lower, upper, exact_workspace, workspace, out);
-  } else {
-    exact_integrated_outcome_probability_between_lanes(
-        plan,
-        unique,
-        terms,
-        lower,
-        upper,
-        measure == ExactResponseMeasure::ObservableResponses,
-        exact_workspace,
-        workspace,
-        out);
-  }
+  const auto density = [&](const double *t, const std::size_t *indices, std::size_t n, double *v) {
+    if (complete_outcome_partition) {
+      exact_finite_response_density_mapped_lanes(plan, unique, t, indices, n, exact_workspace, workspace, v);
+    } else {
+      exact_weighted_outcome_density_mapped_lanes(plan, unique, terms, t, indices, n, exact_workspace, workspace, v);
+    }
+  };
+  integrate_response_lanes(plan, unique, lower, upper, density, exact_workspace, workspace, out);
   workspace->probability_groups.expand(out);
 }
 

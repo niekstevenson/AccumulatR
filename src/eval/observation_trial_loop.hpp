@@ -44,6 +44,7 @@ struct ExactResponseScheduleEntry {
   double lower{0.0};
   double upper{R_PosInf};
   bool denominator{false};
+  bool nonresponse{false};
 };
 
 struct ExactResponseScheduleGroup {
@@ -60,8 +61,9 @@ struct ExactResponseScheduleGroup {
         complete_outcome_partition(complete_outcome_partition_) {}
 
   semantic::Index variant_index{semantic::kInvalidIndex};
-  ExactResponseMeasure measure{ExactResponseMeasure::ObservableResponses};
+  ExactResponseMeasure measure{ExactResponseMeasure::Interval};
   const ObservationProbabilityPlan *plan{nullptr};
+  const ObservationProbabilityPlan *nonresponse_plan{nullptr};
   std::vector<ExactOutcomeTerm> terms;
   bool complete_outcome_partition{false};
   std::vector<ExactResponseScheduleEntry> entries;
@@ -195,10 +197,12 @@ inline ExactResponseScheduleGroup &exact_response_schedule_group(
     const semantic::Index variant_index,
     const ExactResponseMeasure measure,
     const ObservationProbabilityPlan &plan,
-    const ExactVariantPlan &exact_plan) {
+    const ExactVariantPlan &exact_plan,
+    const ObservationProbabilityPlan *nonresponse_plan = nullptr) {
   for (auto &group : *groups) {
     if (group.variant_index == variant_index &&
-        group.measure == measure && group.plan == &plan) {
+        group.measure == measure && group.plan == &plan &&
+        group.nonresponse_plan == nonresponse_plan) {
       return group;
     }
   }
@@ -207,6 +211,7 @@ inline ExactResponseScheduleGroup &exact_response_schedule_group(
       exact_terms_form_complete_outcome_partition(exact_plan, terms);
   groups->emplace_back(
       variant_index, measure, &plan, std::move(terms), complete);
+  groups->back().nonresponse_plan = nonresponse_plan;
   return groups->back();
 }
 
@@ -373,7 +378,12 @@ inline void build_observation_likelihood_schedule(
     const auto bounds = has_observation_bounds
                             ? observation_bounds_for_row(observation_data, row)
                             : ObservationBounds{};
-    if (bounds.truncates()) {
+    const bool truncated = bounds.truncates();
+    const bool known_response = observed_label != semantic::kInvalidIndex;
+    const bool interval_numerator = bounds.censored() ||
+        (known_response && Rcpp::NumericVector::is_na(observed_rt) &&
+         (truncated || bounds.censor_lower > 0.0 || std::isfinite(bounds.censor_upper)));
+    if (truncated) {
       if (schedule->truncated_trials.empty()) {
         schedule->truncated_trials.assign(schedule->trial_count, 0U);
       }
@@ -438,45 +448,48 @@ inline void build_observation_likelihood_schedule(
         continue;
       }
 
-      if (bounds.truncates()) {
-        exact_response_schedule_group(
-            &schedule->response_groups,
-            variant_index,
-            ExactResponseMeasure::ObservableResponses,
-            component_plan.finite_response_plan,
-            exact_plans[static_cast<std::size_t>(variant_index)])
-            .entries.push_back(ExactResponseScheduleEntry{
-                entry, bounds.trunc_lower, bounds.trunc_upper, true});
-      }
-      const bool interval_numerator =
-          Rcpp::NumericVector::is_na(observed_rt) && bounds.censored();
-      if (interval_numerator) {
-        const bool known_response =
-            observed_label != semantic::kInvalidIndex;
-        const ObservationProbabilityPlan *selected_plan = nullptr;
-        if (known_response) {
-          const auto state_code = missing_rt_observation_state_code(
-              component_plan, observed_label);
-          selected_plan = &observation_probability_plan_for_state(
-              component_plan, state_code);
-        }
-        const auto measure =
-            known_response ? ExactResponseMeasure::SelectedResponse
-                           : ExactResponseMeasure::ObservableResponses;
-        const auto &response_plan =
-            known_response ? *selected_plan
-                           : component_plan.finite_response_plan;
+      const auto &exact_plan = exact_plans[static_cast<std::size_t>(variant_index)];
+      if (truncated) {
+        // A direct survival endpoint includes trigger failures. Otherwise add
+        // the missing mass to the window to avoid subtracting a CDF near one.
+        const bool survival = !component_plan.has_hidden_outcomes &&
+            !std::isfinite(bounds.trunc_upper) &&
+            exact_plan.finite_response_survival_root_id != semantic::kInvalidIndex;
+        const bool add_missing = !survival &&
+            (component_plan.has_hidden_outcomes || !exact_plan.no_response.guaranteed_completion);
+        const bool nonresponse = !known_response && !bounds.censored();
+        const auto *none = add_missing ? &observation_probability_plan_for_state(
+            component_plan, missing_all_observation_state_code()) : nullptr;
         auto &group = exact_response_schedule_group(
             &schedule->response_groups,
             variant_index,
-            measure,
+            survival ? ExactResponseMeasure::Survival : ExactResponseMeasure::Interval,
+            component_plan.finite_response_plan,
+            exact_plan, none);
+        group.entries.push_back(ExactResponseScheduleEntry{
+            entry, bounds.trunc_lower, bounds.trunc_upper, true, nonresponse && add_missing});
+        if (nonresponse && add_missing) continue;
+      }
+      if (interval_numerator) {
+        const auto &response_plan = known_response
+            ? observation_probability_plan_for_state(component_plan,
+                  missing_rt_observation_state_code(component_plan, observed_label))
+            : component_plan.finite_response_plan;
+        auto &group = exact_response_schedule_group(
+            &schedule->response_groups,
+            variant_index,
+            ExactResponseMeasure::Interval,
             response_plan,
-            exact_plans[static_cast<std::size_t>(variant_index)]);
+            exact_plan);
         const auto append_interval = [&](const double lower,
                                          const double upper) {
           group.entries.push_back(ExactResponseScheduleEntry{
               entry, lower, upper});
         };
+        if (!bounds.censored()) {
+          append_interval(std::max(bounds.trunc_lower, bounds.censor_lower),
+                          std::min(bounds.trunc_upper, bounds.censor_upper));
+        }
         if (bounds.missingness == 1 || bounds.missingness == 3) {
           append_interval(bounds.trunc_lower, bounds.censor_lower);
         }
@@ -702,7 +715,7 @@ inline void evaluate_observation_likelihood_trial_values_lanes(
     }
     evaluate_observation_lanes(
         exact_plans,
-        min_ll,
+        direct_trial_values ? min_ll : R_NegInf,
         group.variant_index,
         *group.plan,
         lanes,
@@ -735,8 +748,13 @@ inline void evaluate_observation_likelihood_trial_values_lanes(
             exact_plans, group.variant_index),
         &response_interval,
         &values);
+    auto &none = response_interval.terminal_values;
+    if (group.nonresponse_plan) {
+      evaluate_observation_lanes(exact_plans, R_NegInf, group.variant_index,
+                                 *group.nonresponse_plan, lanes, &workspace, &none);
+    }
     for (std::size_t lane = 0U; lane < lane_count; ++lane) {
-      const double probability = values[lane];
+      const double probability = values[lane] + (group.nonresponse_plan ? none[lane] : 0.0);
       if (!(std::isfinite(probability) && probability > 0.0)) {
         continue;
       }
@@ -745,10 +763,13 @@ inline void evaluate_observation_likelihood_trial_values_lanes(
                               : *active_response_entries[lane];
       const double component_weight =
           entries != nullptr ? 1.0 : entry_weight(entry.observation);
-      const double value =
-          std::log(probability) +
-          (component_weight == 1.0 ? 0.0 : std::log(component_weight));
+      const double log_weight = component_weight == 1.0 ? 0.0 : std::log(component_weight);
+      const double value = std::log(probability) + log_weight;
       if (entry.denominator) {
+        if (entry.nonresponse && none[lane] > 0.0) {
+          accumulate(trial_loglik, scaled_sums.data(), entry.observation.trial_index,
+                     std::log(none[lane]) + log_weight);
+        }
         accumulate(
             denominator_loglik.data(),
             denominator_scaled_sums.data(),

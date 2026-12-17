@@ -436,7 +436,7 @@ race_spec <- function(n_outcomes = 1L) {
 #'
 #' @param spec A `race_spec` object.
 #' @param id Label for the accumulator.
-#' @param dist Distribution family: `"lognormal"`, `"gamma"`, `"exgauss"`,
+#' @param dist Distribution family: `"normal"` (conditioned on a positive time), `"lognormal"`, `"gamma"`, `"exgauss"`,
 #'   `"LBA"`, or `"RDM"`. Names are case-insensitive.
 #' @param onset Start time for the accumulator. This can be a fixed numeric
 #'   onset or a chained onset created with `after()`.
@@ -986,6 +986,7 @@ finalize_model <- function(model) {
 
 dist_param_names <- function(dist) {
   switch(tolower(dist),
+    normal = c("mu", "sigma"),
     lognormal = c("m", "s"),
     gamma = c("shape", "rate"),
     exgauss = c("mu", "sigma", "tau"),
@@ -1469,6 +1470,7 @@ build_param_matrix <- function(model,
     t0 <- param_values[[paste0(acc_id, ".t0")]]
     valid <- all(is.finite(c(t0, p_vals))) && t0 >= 0 &&
       switch(tolower(accs[[i]]$dist),
+        normal = p_vals[[2]] > 0 && is.finite(p_vals[[1]] / p_vals[[2]]),
         lognormal = p_vals[[2]] > 0,
         gamma = p_vals[[1]] > 0 && p_vals[[2]] > 0,
         exgauss = p_vals[[2]] > 0 && p_vals[[3]] > 0 &&

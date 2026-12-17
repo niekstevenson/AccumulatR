@@ -201,34 +201,15 @@ inline void exact_finite_outcome_probability_lanes(
 inline void exact_terminal_no_response_probability_lanes(
     const ExactVariantPlan &plan,
     const ObservationLaneBatchView lanes,
-  ExactStepLaneWorkspace *workspace,
-  std::vector<double> *out) {
-  const auto lane_count = lanes.size;
-  out->assign(lane_count, 0.0);
-  auto &products = workspace->input_weights;
-  for (const auto &compiled_state : plan.trigger_state_table.states) {
-    exact_compiled_trigger_state_weights_lanes(
-        plan, lanes, lane_count, compiled_state, &products);
-    const auto *shared_started =
-        exact_compiled_trigger_shared_started(plan, compiled_state);
-    for (const auto leaf_index : plan.no_response.leaf_indices) {
-      for (std::size_t lane_index = 0; lane_index < lane_count; ++lane_index) {
-        if (products[lane_index] == 0.0) {
-          continue;
-        }
-        products[lane_index] *= exact_leaf_q_for_trigger_state(
-            plan.leaf_trigger_index,
-            shared_started,
-            leaf_index,
-            lanes.q(leaf_index, lane_index));
-      }
-    }
-    for (std::size_t lane_index = 0; lane_index < lane_count; ++lane_index) {
-      (*out)[lane_index] += products[lane_index];
-    }
-  }
-  for (auto &value : *out) {
-    value = clamp_probability(value);
+    double *out) {
+  // In a direct race every trigger must fail. Count a shared trigger once.
+  std::fill_n(out, lanes.size, plan.no_response.guaranteed_completion ? 0.0 : 1.0);
+  if (plan.no_response.guaranteed_completion) return;
+  const auto &program = *plan.geometry;
+  for (semantic::Index i = 0; i < program.layout.n_triggers; ++i) {
+    const auto member = program.trigger_member_indices[program.trigger_member_offsets[i]];
+    for (std::size_t lane = 0; lane < lanes.size; ++lane)
+      out[lane] *= lanes.q(member, lane);
   }
 }
 

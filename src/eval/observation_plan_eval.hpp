@@ -162,15 +162,7 @@ inline void evaluate_observation_lanes(
       break;
     }
     case ObservationPlanOpKind::NoResponseProbability:
-      exact_terminal_no_response_probability_lanes(
-          exact_plan,
-          lanes,
-          &exact_workspace,
-          &workspace->exact_values);
-      std::copy(
-          workspace->exact_values.begin(),
-          workspace->exact_values.end(),
-          values);
+      exact_terminal_no_response_probability_lanes(exact_plan, lanes, values);
       break;
     case ObservationPlanOpKind::WeightedSum:
       if (op.value_kind == ObservationPlanValueKind::Log) {

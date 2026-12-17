@@ -2,6 +2,8 @@
 
 ## AccumulatR 1.1.0
 
+CRAN release: 2026-12-13
+
 - Added support for ordered responses defined by logical rules.
 - Reduced repeated calculations in races with shared accumulators.
 - Improved numerical integration for narrow distributions and gamma

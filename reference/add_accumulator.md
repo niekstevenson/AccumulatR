@@ -23,8 +23,9 @@ add_accumulator(spec, id, dist, onset = 0)
 
 - dist:
 
-  Distribution family: `"lognormal"`, `"gamma"`, `"exgauss"`, `"LBA"`,
-  or `"RDM"`. Names are case-insensitive.
+  Distribution family: `"normal"` (conditioned on a positive time),
+  `"lognormal"`, `"gamma"`, `"exgauss"`, `"LBA"`, or `"RDM"`. Names are
+  case-insensitive.
 
 - onset:
 

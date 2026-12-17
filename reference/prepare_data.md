@@ -54,9 +54,11 @@ component. An omitted or `NA` label averages over the model's mixture
 probabilities.
 
 **Missing observations.** For single-response models, `R = NA` and
-`rt = NA` denote no observed response. A finite `rt` requires a response
-label. A known response with `rt = NA` requires a censoring code or a
-model with an observation rule such as `guess` or `map_outcome_to`.
+`rt = NA` denote no observed response when there is no censoring code.
+With a code, they denote a censored response of unknown identity. A
+finite `rt` requires a response label. A known response with `rt = NA`
+requires a censoring code or a model with an observation rule such as
+`guess` or `map_outcome_to`.
 
 **Ranked responses.** Supply paired columns `R2`/`rt2`, `R3`/`rt3`, and
 so on. The first pair must be observed. Labels cannot repeat, and
@@ -64,10 +66,15 @@ observed times must increase strictly. Later pairs may both be `NA`; all
 subsequent ranks must then also be missing. Ranked observations support
 neither censoring/truncation nor guessing/remapping rules.
 
-**Censoring and truncation.** `LT` and `UT` define the observation
-window. An active truncation window conditions the likelihood on an
-observable response with \\LT \le rt \le UT\\. For a censored trial set
-`rt = NA` and use:
+**Censoring and truncation.** `LT` and `UT` apply only to finite
+response times. The likelihood conditions each truncated trial on a
+response within \\LT \le rt \le UT\\ or no observed response.
+Nonresponses include outcomes mapped to `NA`. For a known response with
+a missing time and no censoring code, the likelihood integrates over the
+uncensored part of the truncation window.
+
+Censoring records a response whose time falls in a known interval. For a
+censored trial set `rt = NA` and supply a `missingness` code.
 
 - `missingness = 1` for \\LT \le rt \< LC\\;
 
@@ -77,8 +84,8 @@ observable response with \\LT \le rt \le UT\\. For a censored trial set
 
 `R` may retain a known response or be `NA`. Uncensored trials use
 `missingness = NA`. Missing bounds default to `LT = LC = 0` and
-`UC = UT = Inf`. These bounds describe the recorded response time. Times
-exactly at `LC` or `UC` remain uncensored.
+`UC = UT = Inf`. The windows `[LT, UT]` and `[LC, UC]` must overlap.
+Exact times must lie in both windows, including their endpoints.
 
 ## Examples
 

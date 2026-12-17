@@ -1,6 +1,6 @@
 # Simulate behavioral data from a model
 
-Generate one trial for each accumulator block in `params_df`, using the
+Draw one trial for each accumulator block in `params_df`, using the
 model's response rules, timing dependencies, triggers, and mixture
 weights.
 
@@ -38,6 +38,8 @@ simulate(
   label across all rows of its trial; `NA` draws a component from the
   mixture. An onset value replaces a fixed onset or adds a nonnegative
   delay to a chained onset; `NA` uses the onset specified in the model.
+  Optional `LT` and `UT` columns specify truncation bounds, and `LC` and
+  `UC` specify censoring bounds. Repeat each bound across its trial.
 
 - seed:
 
@@ -59,16 +61,27 @@ simulate(
 
 ## Value
 
-A data frame with one row per trial and columns `trials`, `R`, and `rt`.
-A trial with no observed response has `R = NA` and `rt = NA`. If
-`n_outcomes > 1`, additional ordered response pairs such as `R2`/`rt2`
-are included; unobserved later ranks are `NA`.
+A data frame with one row per retained trial and columns `trials`, `R`,
+and `rt`. A trial with no observed response has `R = NA` and `rt = NA`.
+If `n_outcomes > 1`, additional ordered response pairs such as
+`R2`/`rt2` are included; unobserved later ranks are `NA`.
 
 ## Details
 
 Use the same model to build `params_df` and simulate the data. Supply
 valid parameter values and keep the matrix and conditioning table in
 matching row order; simulation does not check their layout or domains.
+
+Truncation discards only finite response times outside `[LT, UT]`.
+Discarded trials are not redrawn. The result keeps the original trial
+numbers and includes the bounds when supplied.
+
+For retained responses below `LC` or above `UC`, censoring keeps `R`,
+sets `rt = NA` and records `missingness = 1` or `2`, respectively. Both
+operations use the winning time before a guessing rule hides it.
+Nonresponses, including outcomes mapped to `NA`, are always retained and
+never censored. Each draw gets its own censoring code, independent of
+any `missingness` column in `trial_df`.
 
 ## See also
 

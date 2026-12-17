@@ -9,7 +9,7 @@ data into one row per accumulator per trial for log_likelihood()."><meta propert
 
     <a class="navbar-brand me-2" href="../index.html">AccumulatR</a>
 
-    <small class="nav-text text-muted me-auto" data-bs-toggle="tooltip" data-bs-placement="bottom" title="">1.1.0</small>
+    <small class="nav-text text-muted me-auto" data-bs-toggle="tooltip" data-bs-placement="bottom" title="">1.1.0.9000</small>
 
 
     <button class="navbar-toggler" type="button" data-bs-toggle="collapse" data-bs-target="#navbar" aria-controls="navbar" aria-expanded="false" aria-label="Toggle navigation">
@@ -98,7 +98,9 @@ nonnegative delay to a chained onset. Omit it to use model defaults.</p>
 <p><strong>Mixtures.</strong> A nonmissing <code>component</code> label conditions on that component.
 An omitted or <code>NA</code> label averages over the model's mixture probabilities.</p>
 <p><strong>Missing observations.</strong> For single-response models, <code>R = NA</code> and <code>rt = NA</code>
-denote no observed response. A finite <code>rt</code> requires a response label.
+denote no observed response when there is no censoring code. With a code,
+they denote a censored response of unknown identity. A finite <code>rt</code> requires
+a response label.
 A known response with <code>rt = NA</code> requires a censoring code or a model with
 an observation rule such as <code>guess</code> or <code>map_outcome_to</code>.</p>
 <p><strong>Ranked responses.</strong> Supply paired columns <code>R2</code>/<code>rt2</code>, <code>R3</code>/<code>rt3</code>, and so
@@ -106,16 +108,20 @@ on. The first pair must be observed. Labels cannot repeat, and observed
 times must increase strictly. Later pairs may both be <code>NA</code>; all subsequent
 ranks must then also be missing. Ranked observations support neither
 censoring/truncation nor guessing/remapping rules.</p>
-<p><strong>Censoring and truncation.</strong> <code>LT</code> and <code>UT</code> define the observation window.
-An active truncation window conditions the likelihood on an observable
-response with \(LT \le rt \le UT\). For a censored trial set <code>rt = NA</code>
-and use:</p><ul><li><p><code>missingness = 1</code> for \(LT \le rt &lt; LC\);</p></li>
+<p><strong>Censoring and truncation.</strong> <code>LT</code> and <code>UT</code> apply only to finite response
+times. The likelihood conditions each truncated trial on a response within
+\(LT \le rt \le UT\) or no observed response. Nonresponses include
+outcomes mapped to <code>NA</code>. For a known response with a missing time and
+no censoring code, the likelihood integrates over the uncensored part
+of the truncation window.</p>
+<p>Censoring records a response whose time falls in a known interval.
+For a censored trial set <code>rt = NA</code> and supply a <code>missingness</code> code.</p><ul><li><p><code>missingness = 1</code> for \(LT \le rt &lt; LC\);</p></li>
 <li><p><code>missingness = 2</code> for \(UC &lt; rt \le UT\);</p></li>
 <li><p><code>missingness = 3</code> for the union of those intervals.</p></li>
 </ul><p><code>R</code> may retain a known response or be <code>NA</code>. Uncensored trials use
 <code>missingness = NA</code>. Missing bounds default to <code>LT = LC = 0</code> and
-<code>UC = UT = Inf</code>. These bounds describe the recorded response time.
-Times exactly at <code>LC</code> or <code>UC</code> remain uncensored.</p>
+<code>UC = UT = Inf</code>. The windows <code>[LT, UT]</code> and <code>[LC, UC]</code> must overlap.
+Exact times must lie in both windows, including their endpoints.</p>
     </div>
 
     <div class="section level2">

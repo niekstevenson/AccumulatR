@@ -439,7 +439,7 @@ inline void evaluate_compiled_lane_integral_node(
     if (has_infinite_upper) {
       for (std::size_t i = 0; i < child_count; ++i) {
         scratch.times[i] = scratch.infinite_integrals[requests[i]]
-            ? scratch.integral_origins[requests[i]] + times[i] / (1.0-times[i]) : times[i];
+            ? scratch.integral_origins[requests[i]] + elapsed_time(times[i]) : times[i];
       }
     }
     auto &child = executor->lanes.integral_frame(integral_depth, child_count);
@@ -456,9 +456,8 @@ inline void evaluate_compiled_lane_integral_node(
       scratch.density_values.resize(scratch.adaptive.values.size());
       const auto offset = values - scratch.adaptive.values.data();
       for (std::size_t i = 0; i < child_count; ++i) {
-        const double v = 1.0 - times[i];
         const double mass = has_infinite_upper && scratch.infinite_integrals[requests[i]]
-            ? density.pdf[i] / (v * v) : density.pdf[i];
+            ? transformed_density(density.pdf[i], times[i]) : density.pdf[i];
         scratch.density_values[offset + i] = mass;
         values[i] = mass * child_values[i];
       }
@@ -468,12 +467,11 @@ inline void evaluate_compiled_lane_integral_node(
     evaluate_compiled_lane_execution(plan, program.roots[kernel.root_id], execution,
         executor, &child, child_count, &child_values, integral_depth + 1U);
 
-    for (std::size_t i = 0U; i < child_count; ++i) {
-      values[i] = std::isfinite(child_values[i]) ? child_values[i] : 0.0;
-    }
+    std::copy_n(child_values.data(), child_count, values);
     if (has_infinite_upper) {
       for (std::size_t i = 0; i < child_count; ++i) {
-        if (scratch.infinite_integrals[requests[i]]) values[i] /= (1.0-times[i])*(1.0-times[i]);
+        if (scratch.infinite_integrals[requests[i]])
+          values[i] = transformed_density(values[i], times[i]);
       }
     }
   };
@@ -508,13 +506,27 @@ inline void evaluate_compiled_lane_integral_node(
           ? scratch.integral_origins[panel.lane] : -std::numeric_limits<double>::infinity();
       // A time gate or a capped CDF can change branch at any free time.
       for (const auto time : kernel.cumulative_times) {
-        const double t = integration_coordinate(parent->time(time, lane), origin);
+        const double t = integration_coordinate(parent->time(time, lane), origin, panel.lower < 0.0);
         if (t > panel.lower && t < panel.upper) points.push_back(t);
       }
+      const auto first_density_knot = points.size();
       for (const auto i : kernel.cumulative_leaves)
         add_source_knots(program, program.time_sources[i], &executor->lanes, *parent, lane,
             panel, points, origin);
+      // Secondary density windows beyond the integrating PDF add no useful
+      // resolution. Leave all time gates and the full tail in the integral.
+      if (measured && std::isfinite(origin) && panel.lower < 0 && points.size() > first_density_knot) {
+        const auto &source = program.source_programs[kernel.density_measure];
+        const auto leaf = executor->lanes.source_state().leaf_batch(source.leaf_index);
+        const auto row = leaf.physical_row(executor->lanes.source_lane(*parent, lane));
+        const auto window = leaf_time_window(source, leaf, row, leaf.onset(row) + leaf.t0(row));
+        if (window.upper <= origin) return;
+        const double end = integration_coordinate(window.upper, origin, true);
+        points.erase(std::remove_if(points.begin() + first_density_knot, points.end(),
+            [end](const auto &point) { return point.time > end; }), points.end());
+      }
     });
+    if (has_infinite_upper && !measured) resolve_wide_panels(work);
   };
   const double relative = has_infinite_upper
       ? executor->terminal_relative_tolerance : kAdaptiveRelativeTolerance;
@@ -523,17 +535,19 @@ inline void evaluate_compiled_lane_integral_node(
     constexpr auto order = decltype(rule)::value;
     // The embedded rules can both miss a narrow PDF. Compare its quadrature
     // mass with the CDF over each panel, using the same distribution interface.
-    const auto map_time = [&](double u, std::size_t request) {
-      return has_infinite_upper && scratch.infinite_integrals[request]
-          ? scratch.integral_origins[request] + u / (1.0 - u) : u;
-    };
     for (std::size_t begin = 0; begin < work->panels.size(); begin += kAdaptiveNodeBatchSize / 2) {
       const auto count = std::min(kAdaptiveNodeBatchSize / 2, work->panels.size() - begin);
       for (std::size_t i = 0; i < count; ++i) {
         const auto &panel = work->panels[begin + i];
         scratch.lanes[2*i] = scratch.lanes[2*i+1] = compiled_frame_lane(lanes, panel.lane);
-        scratch.times[2*i] = map_time(panel.lower, panel.lane);
-        scratch.times[2*i+1] = map_time(panel.upper, panel.lane);
+        double lo = panel.lower, hi = panel.upper;
+        if (has_infinite_upper && scratch.infinite_integrals[panel.lane]) {
+          const double origin = scratch.integral_origins[panel.lane];
+          lo = origin + elapsed_time(lo);
+          hi = hi == 0.0 ? std::numeric_limits<double>::infinity() : origin + elapsed_time(hi);
+        }
+        scratch.times[2*i] = lo;
+        scratch.times[2*i+1] = hi;
       }
       const auto &bounds = evaluate_source_program_lanes(program, kernel.density_measure,
           &executor->lanes, *parent, scratch.lanes.data(), scratch.times.data(), 2 * count,
@@ -560,9 +574,9 @@ inline void evaluate_compiled_lane_integral_node(
     }
   };
   if (has_infinite_upper) {
-    adaptive_integrate_lane_batch<21, 2>(lane_count, scratch.integral_lower.data(),
+    adaptive_integrate_lane_batch<21, true>(lane_count, scratch.integral_lower.data(),
         scratch.integral_upper.data(), evaluate, &scratch.adaptive, out,
-        kAdaptiveAbsoluteTolerance, relative, scales, nullptr, refine, seed);
+        kAdaptiveAbsoluteTolerance, relative, scales, nullptr, refine, seed, scratch.infinite_integrals.data());
   } else {
     adaptive_integrate_lane_batch(lane_count, scratch.integral_lower.data(),
         scratch.integral_upper.data(), evaluate, &scratch.adaptive, out,
@@ -591,9 +605,7 @@ inline void evaluate_compiled_lane_integral_node(
     }
     double value = (*out)[request];
     // A raw integral may still be multiplied by a large external density.
-    value = node.kind == CompiledMathNodeKind::ProbabilityIntegral
-                ? clamp_probability(value)
-                : (std::isfinite(value) ? value : 0.0);
+    if (node.kind == CompiledMathNodeKind::ProbabilityIntegral) value = clamp_probability(value);
     (*out)[request] = value;
     parent->cache_epoch[cache_pos] = parent->cache_current_epoch;
     parent->cache_estimates[cache_pos] = {value, shared && !full_support

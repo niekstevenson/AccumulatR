@@ -28,13 +28,12 @@ enum class ExactResponseMeasure : std::uint8_t {
 struct ExactIntervalLaneWorkspace {
   ProbabilityLaneGroups probability_groups;
   AdaptiveLaneWorkspace adaptive;
-  std::vector<double> lower;
-  std::vector<double> upper;
   std::vector<double> endpoint_times;
   std::vector<std::size_t> endpoint_lanes;
   std::vector<std::size_t> endpoint_destinations;
   std::vector<double> endpoint_values;
   std::vector<double> mapped_times;
+  std::vector<double> scales;
   std::vector<double> terminal_values;
   std::vector<double> root_values;
   std::vector<double> state_values;
@@ -226,24 +225,12 @@ inline void integrate_response_lanes(
     Density density, ExactStepLaneWorkspace *exact_workspace,
     ExactIntervalLaneWorkspace *workspace,
     std::vector<double> *out) {
-  workspace->lower.resize(lanes.size);
-  workspace->upper.resize(lanes.size);
-  bool has_infinite_upper = false;
-  for (std::size_t lane = 0U; lane < lanes.size; ++lane) {
-    if (!(upper[lane] > lower[lane])) {
-      workspace->lower[lane] = workspace->upper[lane] = 0.0;
-    } else if (upper[lane] == std::numeric_limits<double>::infinity()) {
-      has_infinite_upper = true;
-      workspace->lower[lane] = 0.0;
-      workspace->upper[lane] = 1.0;
-    } else {
-      workspace->lower[lane] = lower[lane];
-      workspace->upper[lane] = upper[lane];
-    }
-  }
+  const bool has_infinite_upper = std::find(upper, upper + lanes.size,
+      std::numeric_limits<double>::infinity()) != upper + lanes.size;
   if (!exact_has_single_unweighted_trigger_state(plan)) {
     exact_interval_trigger_weights(plan, lanes, workspace);
   }
+  const double *scales = nullptr;
   const auto evaluate = [&](const double *times,
                             const std::size_t *source_lanes,
                             const std::size_t count,
@@ -254,9 +241,10 @@ inline void integrate_response_lanes(
       for (std::size_t position = 0U; position < count; ++position) {
         const auto source = source_lanes[position];
         if (upper[source] == std::numeric_limits<double>::infinity()) {
-          const double remaining = 1.0 - times[position];
-          workspace->mapped_times[position] =
-              lower[source] + times[position] / remaining;
+          const double v = -times[position];
+          const double elapsed = (1.0 - v) / v;
+          workspace->mapped_times[position] = lower[source] +
+              (scales ? scales[source] * elapsed : elapsed);
         } else {
           workspace->mapped_times[position] = times[position];
         }
@@ -268,11 +256,9 @@ inline void integrate_response_lanes(
       for (std::size_t position = 0U; position < count; ++position) {
         const auto source = source_lanes[position];
         if (upper[source] == std::numeric_limits<double>::infinity()) {
-          const double remaining = 1.0 - times[position];
-          values[position] /= remaining * remaining;
-        }
-        if (!std::isfinite(values[position]) || values[position] <= 0.0) {
-          values[position] = 0.0;
+          const double inverse = -1.0 / times[position];
+          const double value = scales ? scales[source] * values[position] : values[position];
+          values[position] = (value * inverse) * inverse;
         }
       }
     }
@@ -282,16 +268,41 @@ inline void integrate_response_lanes(
     auto &frame = exact_workspace->prepare_initial(lanes, nullptr);
     split_adaptive_panels(work, [&](const auto &panel, auto &points) {
       const auto i = panel.lane;
-      const double origin = has_infinite_upper && upper[i] == std::numeric_limits<double>::infinity()
-          ? lower[i] : -std::numeric_limits<double>::infinity();
       for (const auto id : program.time_sources)
-        add_source_knots(program, id, &exact_workspace->executor.lanes, frame, i, panel, points, origin);
+        add_source_knots(program, id, &exact_workspace->executor.lanes, frame, i,
+            panel, points, -std::numeric_limits<double>::infinity());
+      if (!has_infinite_upper || !std::isinf(upper[i])) return;
+      // Keep the first nonzero cut away from either endpoint. This also
+      // gives a useful unit of time for distributions on very large scales.
+      double first = upper[i];
+      for (const auto &point : points)
+        if (point.time > lower[i]) first = std::min(first, point.time);
+      if (!std::isfinite(first)) return;
+      const double width = first - lower[i];
+      if (width >= 1.0 / kWidePanelRatio && width <= kWidePanelRatio) return;
+      if (!scales) {
+        workspace->scales.assign(lanes.size, 1.0);
+        scales = workspace->scales.data();
+      }
+      workspace->scales[i] = width < 1 ? width : width / std::sqrt(kWidePanelRatio);
     });
+    if (has_infinite_upper) {
+      for (auto &panel : work->panels) {
+        const auto i = panel.lane;
+        if (!std::isinf(upper[i])) continue;
+        const double scale = scales ? scales[i] : 1.0;
+        const auto coordinate = [&](double time) {
+          return -scale / (scale + (time - lower[i]));
+        };
+        panel.lower = coordinate(panel.lower);
+        panel.upper = coordinate(panel.upper);
+      }
+      resolve_wide_panels(work);
+    }
   };
-  adaptive_integrate_lane_batch<21>(
+  adaptive_integrate_lane_batch<21, true>(
       lanes.size,
-      workspace->lower.data(),
-      workspace->upper.data(),
+      lower, upper,
       evaluate,
       &workspace->adaptive,
       out, 1e-8, 1e-6, nullptr, nullptr, AdaptiveNoRefinement{}, seed);

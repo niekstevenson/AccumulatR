@@ -23,8 +23,11 @@ inline DensityWindow leaf_time_window(const CompiledMathSourceProductProgram &so
     // Separate the Gaussian rise from the exponential tail. For negative
     // locations the positive Gaussian excess has scale sigma^2 / |mu|.
     const double right = a < 0.0 ? std::min(z * b, log_tail * b * (b / -a)) : a + z * b;
-    return {origin + std::max(0.0, a - z * b),
-            origin + right + log_tail * leaf.param(2, row), origin + right};
+    const double left = std::max(0.0, a - z * b);
+    const double tail = log_tail * leaf.param(2, row);
+    DensityWindow window{origin + left, origin + right + tail};
+    if (tail > right - left) window.shoulder = origin + right;
+    return window;
   }
   case leaf::DistKind::Normal:
     return {origin + std::max(0.0, a - z * b),
@@ -39,7 +42,11 @@ inline DensityWindow leaf_time_window(const CompiledMathSourceProductProgram &so
   }
   case leaf::DistKind::LBA: {
     const double d = z * leaf.param(3, row);
-    if (a <= d) return {};
+    // With no finite upper window, still anchor the typical crossing time.
+    if (a <= d) {
+      const double scale = (b + 0.5 * leaf.param(2, row)) / std::max(a, leaf.param(3, row));
+      return {origin, std::numeric_limits<double>::infinity(), origin + scale};
+    }
     return {origin + b / (a + d), origin + (b + leaf.param(2, row)) / (a - d)};
   }
   case leaf::DistKind::RDM: {

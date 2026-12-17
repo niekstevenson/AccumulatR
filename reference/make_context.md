@@ -35,7 +35,7 @@ spec <- add_outcome(spec, "A_win", "A")
 structure <- finalize_model(spec)
 make_context(structure)
 #> $cpp
-#> <pointer: 0x5966cd35c830>
+#> <pointer: 0x577e9d2d6a70>
 #> 
 #> $outcome_labels
 #> [1] "A_win"

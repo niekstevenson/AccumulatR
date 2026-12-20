@@ -114,11 +114,10 @@ struct Trial : Evaluator {
   void accumulate(Value v, int columns, double *out, bool direct = false) {
     if (direct && (!(v.x > 0) || !std::isfinite(v.x))) return;
     const int inputs = leaves * columns;
-    const double scale = direct ? 1 / v.x : 1;
     tape.reverse(v, inputs);
     for (int i : tape.touched) {
       auto &d = tape.nodes[i].adjoint;
-      out[row + i % leaves + (i / leaves) * matrix.nrow] += d * scale;
+      out[row + i % leaves + (i / leaves) * matrix.nrow] += direct ? d / v.x : d;
       d = 0;
     }
     tape.touched.clear();

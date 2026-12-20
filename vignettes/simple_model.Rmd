@@ -113,6 +113,22 @@ ll_wrong <- as.numeric(log_likelihood(ctx, prepared, params_df_wrong))
 ll_wrong
 ```
 
+## Differentiate the likelihood
+
+A shared parameter affects several accumulators. Its derivative adds up
+their contributions. For example, to work on the log scale for `t0_shared`,
+multiply the derivative by the current value of `t0_shared`.
+
+```{r}
+score <- log_likelihood_gradient(ctx, prepared, params_df_true)
+score$gradient
+score$gradient[["t0_shared"]] * true_params[["t0_shared"]]
+```
+
+Use `sum = FALSE` for one score per trial. For a regression, use
+`by = "cell"` to get the derivative for each entry of the input matrix
+before combining entries that share a name.
+
 ## Estimate parameters with `optim()`
 
 We estimate six parameters: `R1_A.v`, `R1_B.v`, shared `B`, `R2.m`, `R2.s`,

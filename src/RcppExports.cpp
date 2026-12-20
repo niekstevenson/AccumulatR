@@ -48,6 +48,34 @@ BEGIN_RCPP
     return rcpp_result_gen;
 END_RCPP
 }
+// semantic_gradient_cpp
+SEXP semantic_gradient_cpp(SEXP context, SEXP parameters, SEXP data, SEXP ok, double min_ll);
+RcppExport SEXP _AccumulatR_semantic_gradient_cpp(SEXP contextSEXP, SEXP parametersSEXP, SEXP dataSEXP, SEXP okSEXP, SEXP min_llSEXP) {
+BEGIN_RCPP
+    Rcpp::RObject rcpp_result_gen;
+    Rcpp::RNGScope rcpp_rngScope_gen;
+    Rcpp::traits::input_parameter< SEXP >::type context(contextSEXP);
+    Rcpp::traits::input_parameter< SEXP >::type parameters(parametersSEXP);
+    Rcpp::traits::input_parameter< SEXP >::type data(dataSEXP);
+    Rcpp::traits::input_parameter< SEXP >::type ok(okSEXP);
+    Rcpp::traits::input_parameter< double >::type min_ll(min_llSEXP);
+    rcpp_result_gen = Rcpp::wrap(semantic_gradient_cpp(context, parameters, data, ok, min_ll));
+    return rcpp_result_gen;
+END_RCPP
+}
+// semantic_parameter_gradient_cpp
+Rcpp::NumericMatrix semantic_parameter_gradient_cpp(Rcpp::NumericMatrix gradient, Rcpp::IntegerMatrix index, int count);
+RcppExport SEXP _AccumulatR_semantic_parameter_gradient_cpp(SEXP gradientSEXP, SEXP indexSEXP, SEXP countSEXP) {
+BEGIN_RCPP
+    Rcpp::RObject rcpp_result_gen;
+    Rcpp::RNGScope rcpp_rngScope_gen;
+    Rcpp::traits::input_parameter< Rcpp::NumericMatrix >::type gradient(gradientSEXP);
+    Rcpp::traits::input_parameter< Rcpp::IntegerMatrix >::type index(indexSEXP);
+    Rcpp::traits::input_parameter< int >::type count(countSEXP);
+    rcpp_result_gen = Rcpp::wrap(semantic_parameter_gradient_cpp(gradient, index, count));
+    return rcpp_result_gen;
+END_RCPP
+}
 // semantic_response_probabilities_context_cpp
 SEXP semantic_response_probabilities_context_cpp(SEXP contextSEXP, SEXP paramsSEXP);
 RcppExport SEXP _AccumulatR_semantic_response_probabilities_context_cpp(SEXP contextSEXPSEXP, SEXP paramsSEXPSEXP) {
@@ -105,6 +133,8 @@ static const R_CallMethodDef CallEntries[] = {
     {"_AccumulatR_semantic_make_likelihood_context_prep_cpp", (DL_FUNC) &_AccumulatR_semantic_make_likelihood_context_prep_cpp, 2},
     {"_AccumulatR_semantic_complexity_metrics_context_cpp", (DL_FUNC) &_AccumulatR_semantic_complexity_metrics_context_cpp, 1},
     {"_AccumulatR_semantic_loglik_context_cpp", (DL_FUNC) &_AccumulatR_semantic_loglik_context_cpp, 5},
+    {"_AccumulatR_semantic_gradient_cpp", (DL_FUNC) &_AccumulatR_semantic_gradient_cpp, 5},
+    {"_AccumulatR_semantic_parameter_gradient_cpp", (DL_FUNC) &_AccumulatR_semantic_parameter_gradient_cpp, 3},
     {"_AccumulatR_semantic_response_probabilities_context_cpp", (DL_FUNC) &_AccumulatR_semantic_response_probabilities_context_cpp, 2},
     {"_AccumulatR_make_simulation_context_cpp", (DL_FUNC) &_AccumulatR_make_simulation_context_cpp, 0},
     {"_AccumulatR_observation_bounds_cpp", (DL_FUNC) &_AccumulatR_observation_bounds_cpp, 4},

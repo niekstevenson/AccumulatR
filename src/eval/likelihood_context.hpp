@@ -19,6 +19,7 @@
 #include "observation_component_mixture.hpp"
 #include "observation_model.hpp"
 #include "observation_trial_loop.hpp"
+#include "compiled_gradient.hpp"
 
 namespace accumulatr::eval {
 namespace detail {
@@ -32,6 +33,7 @@ struct LikelihoodWorkspacePool {
     explicit Slot(const std::size_t plans) : workspace(plans) {}
     ObservationLikelihoodLaneWorkspace workspace;
     ObservationLikelihoodSchedule schedule;
+    std::unique_ptr<gradient::Workspace> gradient;
     SEXP data{R_NilValue};
     SEXP data_anchor{R_NilValue};
     std::unique_ptr<Slot> next;

@@ -341,7 +341,31 @@ inline void evaluate_compiled_lane_integral_node(
   const auto &kernel = program.integral_kernels[
       static_cast<std::size_t>(node.integral_kernel_slot)];
   auto &scratch = executor->scratch(integral_depth * 4U);
+  const auto reduction = integral_reduction(plan, kernel, executor->lanes.source_state().started());
+  if (reduction == IntegralReduction::Zero) {
+    out->assign(lane_count, 0);
+    return;
+  }
   scratch.ensure(kAdaptiveNodeBatchSize);
+  if (reduction == IntegralReduction::Cdf) {
+    const auto endpoint = [&](int slot) -> const SourceLaneFill & {
+      for (std::size_t i = 0; i < lane_count; ++i)
+        scratch.times[i] = parent->time(slot, compiled_frame_lane(lanes, i));
+      return evaluate_source_program_lanes(program, kernel.density_measure, &executor->lanes,
+          *parent, lanes, scratch.times.data(), lane_count, kLeafChannelCdf | kLeafChannelSurvival,
+          &executor->sources, 0);
+    };
+    const auto &upper = endpoint(node.time_id);
+    out->assign(upper.cdf.begin(), upper.cdf.begin() + lane_count);
+    if (node.aux_id >= 0) {
+      scratch.integral_lower.assign(upper.survival.begin(), upper.survival.begin() + lane_count);
+      const auto &lower = endpoint(node.aux_id);
+      for (std::size_t i = 0; i < lane_count; ++i)
+        (*out)[i] = std::max(0., lower.cdf[i] < 0.5 ? (*out)[i] - lower.cdf[i]
+                                                     : lower.survival[i] - scratch.integral_lower[i]);
+    }
+    return;
+  }
   scratch.integral_lower.assign(lane_count, -std::numeric_limits<double>::infinity());
   scratch.integral_upper.resize(lane_count);
   const auto cached = [&](std::size_t request, std::size_t pos) {
@@ -395,7 +419,7 @@ inline void evaluate_compiled_lane_integral_node(
       for (std::size_t i = 0; i < lane_count; ++i) {
         const auto lane = compiled_frame_lane(lanes, i);
         const auto source = parent->source_lanes_identity ? lane : parent->source_lanes[lane];
-        if (density.q(source, density.physical_row(source)) == 1.0 && scratch.infinite_integrals[i])
+        if (density.q(density.physical_row(source)) == 1.0 && scratch.infinite_integrals[i])
           scratch.integral_upper[i] = scratch.integral_lower[i];
       }
     }

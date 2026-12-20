@@ -137,7 +137,10 @@ struct CompiledMathRoot {
   CompiledMathExecutionPlan execution{};
 };
 
+enum class IntegralReduction : std::uint8_t { Integrate, Zero, Cdf };
+
 struct CompiledMathIntegralKernel {
+  std::vector<IntegralReduction> trigger_reductions;
   semantic::Index root_id{semantic::kInvalidIndex};
   semantic::Index bind_time_id{semantic::kInvalidIndex};
   CompiledMathExecutionPlan execution{};

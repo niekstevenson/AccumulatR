@@ -936,6 +936,7 @@ set_mixture <- function(spec, mode = c("fixed", "sample"), weights = NULL, refer
   observation$global_n_outcomes <- observation$n_outcomes
   observation$component_n_outcomes <- as.list(component_overrides[!is.na(component_overrides)])
   observation$n_outcomes <- max(observation$n_outcomes, max_component_outcomes)
+  weights <- .mixture_weight_parameter_names(model)
   prep <- list(
     accumulators = acc_defs,
     pools = pool_defs,
@@ -943,7 +944,9 @@ set_mixture <- function(spec, mode = c("fixed", "sample"), weights = NULL, refer
     components = component_defs,
     observation = observation,
     shared_triggers = acc_prep$shared_triggers,
-    parameter_lookup = .parameter_name_lookup(model)
+    parameter_lookup = .parameter_name_lookup(model),
+    weight_params = weights,
+    parameter_layout = .parameter_layout(acc_defs, weights)
   )
   outcome_maps <- .build_outcome_component_maps(
     outcome_defs,
@@ -1326,6 +1329,20 @@ dist_param_names <- function(dist) {
   lookup
 }
 
+.parameter_layout <- function(accs, weights) {
+  params <- lapply(accs, function(acc) dist_param_names(acc$dist))
+  columns <- c("q", "t0", paste0("p", seq_len(max(lengths(params)))), weights)
+  layout <- matrix(NA_character_, length(accs), length(columns),
+                   dimnames = list(NULL, columns))
+  for (i in seq_along(accs)) {
+    layout[i, 1] <- accs[[i]]$shared_trigger_id %||% NA_character_
+    keys <- c("t0", params[[i]])
+    layout[i, 1L + seq_along(keys)] <- paste(names(accs)[i], keys, sep = ".")
+  }
+  if (length(weights)) layout[, weights] <- rep(weights, each = length(accs))
+  layout
+}
+
 .expand_parameter_values <- function(lookup, param_values) {
   required <- unique(unname(lookup))
   expanded <- setNames(numeric(length(lookup)), names(lookup))
@@ -1433,17 +1450,8 @@ build_param_matrix <- function(model,
   names(param_values) <- raw_names
   param_values <- .expand_parameter_values(prep$parameter_lookup, param_values)
 
-  acc_ids <- names(accs)
-  dist_param_list <- lapply(accs, function(acc) dist_param_names(acc$dist))
-  max_p <- max(vapply(dist_param_list, length, integer(1)))
-  p_col_names <- paste0("p", seq_len(max_p))
-  weight_params <- vapply(
-    prep$components$attrs,
-    function(attributes) attributes$weight_param %||% NA_character_,
-    character(1)
-  )
-  weight_params <- unname(weight_params[!is.na(weight_params)])
-  col_names <- c("q", "t0", p_col_names, weight_params)
+  layout <- prep$parameter_layout
+  weight_params <- prep$weight_params
   if (length(weight_params)) {
     weights <- unname(param_values[weight_params])
     if (any(!is.finite(weights) | weights < 0) || sum(weights) > 1) {
@@ -1458,16 +1466,12 @@ build_param_matrix <- function(model,
     }
   }
 
-  base_mat <- matrix(NA_real_, nrow = length(accs), ncol = length(col_names))
-  colnames(base_mat) <- col_names
+  base_mat <- matrix(param_values[layout], nrow(layout), dimnames = dimnames(layout))
+  base_mat[is.na(layout)] <- 0
   for (i in seq_along(accs)) {
-    acc_id <- acc_ids[[i]]
-    dist_params <- dist_param_list[[i]]
-    p_vals <- numeric(max_p)
-    for (j in seq_along(dist_params)) {
-      p_vals[[j]] <- param_values[[paste0(acc_id, ".", dist_params[[j]])]]
-    }
-    t0 <- param_values[[paste0(acc_id, ".t0")]]
+    acc_id <- names(accs)[i]
+    t0 <- base_mat[i, 2]
+    p_vals <- base_mat[i, -(1:2)]
     valid <- all(is.finite(c(t0, p_vals))) && t0 >= 0 &&
       switch(tolower(accs[[i]]$dist),
         normal = p_vals[[2]] > 0 && is.finite(p_vals[[1]] / p_vals[[2]]),
@@ -1485,18 +1489,6 @@ build_param_matrix <- function(model,
     if (!valid) {
       stop("Invalid ", accs[[i]]$dist, " parameters for accumulator '", acc_id, "'", call. = FALSE)
     }
-    trigger <- accs[[i]]$shared_trigger_id
-    q <- if (is.null(trigger)) {
-      0
-    } else {
-      param_values[[trigger]]
-    }
-    base_mat[i, ] <- c(
-      q,
-      t0,
-      p_vals,
-      unname(param_values[weight_params])
-    )
   }
 
   if (length(n_trials) != 1L || !is.numeric(n_trials) ||

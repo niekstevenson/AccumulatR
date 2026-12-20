@@ -21,6 +21,11 @@ struct LikelihoodAPI {
   void (*evaluate)(const PreparedLikelihood *, LikelihoodWorkspace *,
                    const double *parameters, const int *valid_trials,
                    double *trial_loglik);
+  // Same compact trials and one derivative per input cell, in the same layout.
+  // Sum tied cells and apply trial multiplicities when mapping to coefficients.
+  void (*evaluate_gradient)(const PreparedLikelihood *, LikelihoodWorkspace *,
+                            const double *parameters, const int *valid_trials,
+                            double *trial_loglik, double *gradient);
 };
 
 inline const LikelihoodAPI &likelihood_api() {

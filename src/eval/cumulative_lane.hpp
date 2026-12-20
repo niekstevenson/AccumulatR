@@ -55,7 +55,7 @@ inline bool prepare_cumulative_lanes(
       const auto lane = static_cast<std::size_t>(compiled_frame_lane(lanes, i));
       const auto source = frame.source_lanes_identity ? lane : frame.source_lanes[lane];
       const auto row = input.physical_row(source);
-      set(i, field, input.q(source, row));
+      set(i, field, input.q(row));
       set(i, field + 1, input.t0(row));
       const double origin = full_support ? anchor.onset(anchor.physical_row(source)) : 0.0;
       set(i, field + 2, input.onset(row) - origin);

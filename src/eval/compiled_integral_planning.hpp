@@ -1,5 +1,6 @@
 #pragma once
 
+#include "leaf_kernel.hpp"
 #include "compiled_math_kernel_planning.hpp"
 #include "compiled_probability.hpp"
 #include "exact_compiled_math_finalize.hpp"
@@ -169,6 +170,25 @@ inline void compile_cumulative_integral_dependencies(ExactVariantBuildState *pla
             program->source_programs[op.source_product_program_id].kind ==
                 CompiledMathSourceProductProgramKind::LeafAbsolute;
       });
+      // Each evaluation batch has one shared-trigger state. Eliminate
+      // identically zero factors or integrate the remaining density directly.
+      const auto &table = plan->trigger_state_table;
+      if (kernel.translation_invariant && table.states.size() > 1) {
+        for (const auto &state : table.states) {
+          auto absent = [&](int id) {
+            const int leaf = program->source_programs[id].leaf_index;
+            const int trigger = plan->program.leaf_descriptors[leaf].trigger_index;
+            return trigger >= 0 && !table.shared_started_values[state.shared_started_offset + trigger];
+          };
+          bool zero = absent(kernel.density_measure), lone = true;
+          for (const auto &op : factors) {
+            if (!absent(op.source_product_program_id)) lone = false;
+            else if (op.value_channel_mask & kLeafChannelCdf) zero = true;
+          }
+          kernel.trigger_reductions.push_back(zero ? IntegralReduction::Zero :
+              lone ? IntegralReduction::Cdf : IntegralReduction::Integrate);
+        }
+      }
       kernel.density_factors.offset = program->source_product_ops.size();
       kernel.density_factors.size = factors.size();
       program->source_product_ops.insert(program->source_product_ops.end(), factors.begin(), factors.end());

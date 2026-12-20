@@ -13,6 +13,14 @@ semantic_loglik_context_cpp <- function(contextSEXP, paramsSEXP, dataSEXP, okSEX
     .Call(`_AccumulatR_semantic_loglik_context_cpp`, contextSEXP, paramsSEXP, dataSEXP, okSEXP, minLLSEXP)
 }
 
+semantic_gradient_cpp <- function(context, parameters, data, ok, min_ll) {
+    .Call(`_AccumulatR_semantic_gradient_cpp`, context, parameters, data, ok, min_ll)
+}
+
+semantic_parameter_gradient_cpp <- function(gradient, index, count) {
+    .Call(`_AccumulatR_semantic_parameter_gradient_cpp`, gradient, index, count)
+}
+
 semantic_response_probabilities_context_cpp <- function(contextSEXP, paramsSEXP) {
     .Call(`_AccumulatR_semantic_response_probabilities_context_cpp`, contextSEXP, paramsSEXP)
 }

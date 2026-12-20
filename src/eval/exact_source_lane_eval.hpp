@@ -93,7 +93,7 @@ inline void prepare_source_leaf_batch(
     }
     const int physical_row = leaves.physical_row(source_lane);
     elapsed[i] = elapsed_time(i, leaves, physical_row);
-    q[i] = leaves.q(source_lane, physical_row);
+    q[i] = leaves.q(physical_row);
     if constexpr (Kind == leaf::DistKind::Exgauss) {
       out->normalizer()[i] = workspace->source_state().cached_normalizer(
           source_program.leaf_index, source_lane, [&] {
@@ -342,8 +342,15 @@ inline SourceLaneFill &evaluate_onset_source_program_lanes(
           const auto j = parents[i];
           const double x = t[i], y = scratch.upper[j] - t[i];
           const double p = x < y ? scratch.powers[j].left : scratch.powers[j].right;
-          const double scale = p == 1 ? 1 : std::pow(2 * std::min(x, y) / (x + y), p - 1);
+          const double u = 2 * std::min(x, y) / (x + y);
+          double scale = p == 1 ? 1 : std::pow(u, p - 1);
           scratch.jacobian[i] = p * scale;
+          // For tiny gamma shapes u^p can underflow. Preserve the product
+          // of the Jacobian and the limiting density proportional to t^(1/p-1).
+          if (scale < 1e-150) {
+            scale = 1e-150;
+            scratch.jacobian[i] = p * std::pow(u * scale, 1 - 1 / p);
+          }
           // Compute the shorter delay directly to avoid cancellation at either end.
           scratch.times[i] = x < y ? x * scale : (x + y) - y * scale;
           scratch.delay[i] = x < y ? (x + y) - x * scale : y * scale;
@@ -377,7 +384,7 @@ inline SourceLaneFill &evaluate_onset_source_program_lanes(
         const auto &onset = evaluate_source_program_lanes(program, onset_id, workspace, frame,
             &lane, times + i, 1, kLeafChannelCdf, source_workspace, depth + 1U);
         const auto source = workspace->source_lane(frame, lane);
-        value = onset.cdf[0] * (1.0 - leaf.q(source, leaf.physical_row(source)));
+        value = onset.cdf[0] * (1.0 - leaf.q(leaf.physical_row(source)));
       }
       const double cdf = clamp_probability(value);
       if (fill_mask & kLeafChannelCdf) scratch.out.cdf[i] = cdf;

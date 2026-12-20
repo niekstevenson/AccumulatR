@@ -14,7 +14,7 @@
 #' 3. Call [finalize_model()] and supply values with [build_param_matrix()].
 #' 4. Generate observations with [simulate()], or use experimental data.
 #' 5. Call [prepare_data()] and [make_context()], then evaluate candidate
-#'    parameters with [log_likelihood()].
+#'    parameters with [log_likelihood()] or [log_likelihood_gradient()].
 #'
 #' See `vignette("getting_started", package = "AccumulatR")` for a worked example.
 #'

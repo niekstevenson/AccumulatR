@@ -21,7 +21,7 @@ The main workflow is:
 \item Call \code{\link[=finalize_model]{finalize_model()}} and supply values with \code{\link[=build_param_matrix]{build_param_matrix()}}.
 \item Generate observations with \code{\link[=simulate]{simulate()}}, or use experimental data.
 \item Call \code{\link[=prepare_data]{prepare_data()}} and \code{\link[=make_context]{make_context()}}, then evaluate candidate
-parameters with \code{\link[=log_likelihood]{log_likelihood()}}.
+parameters with \code{\link[=log_likelihood]{log_likelihood()}} or \code{\link[=log_likelihood_gradient]{log_likelihood_gradient()}}.
 }
 
 See \code{vignette("getting_started", package = "AccumulatR")} for a worked example.

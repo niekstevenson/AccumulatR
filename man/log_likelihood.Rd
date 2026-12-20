@@ -66,3 +66,6 @@ prepared <- prepare_data(structure, data_df)
 ctx <- make_context(structure)
 log_likelihood(ctx, prepared, params_df)
 }
+\seealso{
+\code{\link[=log_likelihood_gradient]{log_likelihood_gradient()}} for derivatives with respect to the parameters.
+}

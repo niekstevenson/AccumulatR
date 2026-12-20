@@ -27,20 +27,10 @@ struct ExactLaneLeafBatchView {
                 static_cast<std::size_t>(row)];
   }
 
-  inline double q(const std::size_t lane,
-                  const int row) const noexcept {
-    if (trigger_index == semantic::kInvalidIndex) {
-      return 0.0;
-    }
-    const auto *started_values =
-        shared_started == nullptr ? uniform_shared_started
-                                  : shared_started[lane];
-    const auto started =
-        started_values[static_cast<std::size_t>(trigger_index)];
-    if (started <= 1U) {
-      return started == 1U ? 0.0 : 1.0;
-    }
-    return base[row];
+  double q(int row) const noexcept {
+    if (trigger_index < 0) return 0;
+    const auto started = shared_started[trigger_index];
+    return started <= 1 ? 1 - started : base[row];
   }
 
   inline double t0(const int row) const noexcept {
@@ -56,8 +46,7 @@ struct ExactLaneLeafBatchView {
   const double *base{nullptr};
   const double *onset_values{nullptr};
   const int *physical_rows{nullptr};
-  const std::uint8_t *const *shared_started{nullptr};
-  const std::uint8_t *uniform_shared_started{nullptr};
+  const std::uint8_t *shared_started{nullptr};
   semantic::Index trigger_index{semantic::kInvalidIndex};
   int nrow{0};
   double onset_abs_value{0.0};
@@ -88,14 +77,14 @@ public:
         physical_row_epoch_(plan.leaf_descriptors.size(), 0U),
         row_maps_(capacity, nullptr),
         row_offsets_(capacity, 0),
-        shared_started_(capacity, nullptr),
         active_row_maps_(row_maps_.data()),
-        active_row_offsets_(row_offsets_.data()),
-        active_shared_started_(shared_started_.data()) {}
+        active_row_offsets_(row_offsets_.data()) {}
 
   double factor_floor() const noexcept { return factor_floor_; }
 
-  void bind_matrix(const ParamMatrixView &matrix,
+  const std::uint8_t *started() const noexcept { return shared_started_; }
+
+  void bind_matrix(const ParamMatrixView &matrix, const std::uint8_t *started,
                    const std::size_t lane_count) noexcept {
     factor_floor_ = matrix.factor_floor;
     base_ = matrix.base;
@@ -107,8 +96,7 @@ public:
     active_row_offsets_ = row_offsets_.data();
     active_lane_count_ = lane_count;
     advance_physical_row_epoch();
-    active_shared_started_ = shared_started_.data();
-    uniform_shared_started_ = nullptr;
+    shared_started_ = started;
   }
 
   void bind_initial_batch(
@@ -129,16 +117,13 @@ public:
       active_lane_count_ = lanes.size;
       advance_physical_row_epoch();
     }
-    active_shared_started_ = nullptr;
-    uniform_shared_started_ = shared_started;
+    shared_started_ = shared_started;
   }
 
   void bind_lane(const std::size_t lane,
-                 const ParamView &params,
-                 const std::uint8_t *shared_started) noexcept {
+                 const ParamView &params) noexcept {
     row_maps_[lane] = params.row_map;
     row_offsets_[lane] = params.row_offset;
-    shared_started_[lane] = shared_started;
   }
 
   ExactLaneLeafBatchView leaf_batch(
@@ -162,8 +147,7 @@ public:
         base_,
         onset_,
         rows,
-        active_shared_started_,
-        uniform_shared_started_,
+        shared_started_,
         plan_.leaf_descriptors[leaf].trigger_index,
         nrow_,
         plan_.leaf_descriptors[leaf].onset_abs_value};
@@ -214,20 +198,26 @@ private:
   mutable std::vector<double> normalizers_;
   mutable std::vector<std::uint32_t> normalizer_epochs_;
   std::uint32_t normalizer_epoch_{0U};
-  const std::uint8_t *uniform_shared_started_{nullptr};
+  const std::uint8_t *shared_started_{nullptr};
   mutable std::vector<int> physical_rows_;
   mutable std::vector<std::uint32_t> physical_row_epoch_;
   std::uint32_t physical_row_current_epoch_{1U};
   std::vector<const int *> row_maps_;
   std::vector<int> row_offsets_;
-  std::vector<const std::uint8_t *> shared_started_;
   const int *active_physical_rows_{nullptr};
   std::size_t active_physical_row_stride_{0U};
   const int *const *active_row_maps_{nullptr};
   const int *active_row_offsets_{nullptr};
   std::size_t active_lane_count_{0U};
-  const std::uint8_t *const *active_shared_started_{nullptr};
 };
+
+inline IntegralReduction integral_reduction(const ExactVariantPlan &plan,
+    const CompiledMathIntegralKernel &kernel, const std::uint8_t *started) {
+  if (kernel.trigger_reductions.empty()) return IntegralReduction::Integrate;
+  const auto &table = plan.trigger_state_table;
+  const auto state = (started - table.shared_started_values.data()) / table.trigger_count;
+  return kernel.trigger_reductions[state];
+}
 
 template <typename Lanes>
 inline void exact_compiled_trigger_state_weights_lanes(

@@ -10,17 +10,10 @@ namespace detail {
 
 constexpr std::size_t kExactLaneTileSize = 512U;
 
-struct ExactStepLaneInput {
-  const ParamView *params{nullptr};
-  const std::uint8_t *shared_started{nullptr};
-  double observed_time{0.0};
-};
-
 struct ExactStepLaneWorkspace {
   explicit ExactStepLaneWorkspace(const ExactVariantPlan &plan)
       : executor(plan.compiled_math),
         source_state(plan, kExactLaneTileSize) {
-    step_inputs.reserve(kExactLaneTileSize);
     executor.lanes.set_source_state(&source_state);
   }
 
@@ -28,23 +21,6 @@ struct ExactStepLaneWorkspace {
   ExactStepLaneWorkspace &operator=(const ExactStepLaneWorkspace &) = delete;
   ExactStepLaneWorkspace(ExactStepLaneWorkspace &&) = delete;
   ExactStepLaneWorkspace &operator=(ExactStepLaneWorkspace &&) = delete;
-
-  CompiledLaneFrame &prepare(
-      const ExactStepLaneInput *lanes,
-      const std::size_t lane_count) {
-    source_state.bind_matrix(*lanes[0].params->matrix, lane_count);
-    auto &frame = executor.lanes.top(lane_count);
-    const auto observed = static_cast<std::size_t>(
-        CompiledMathTimeSlot::Observed) * frame.stride;
-    for (std::size_t lane = 0; lane < lane_count; ++lane) {
-      const auto &input = lanes[lane];
-      source_state.bind_lane(lane, *input.params, input.shared_started);
-      frame.time_values[observed + lane] = input.observed_time;
-    }
-    frame.time_valid[static_cast<std::size_t>(
-        CompiledMathTimeSlot::Observed)] = 1U;
-    return frame;
-  }
 
   CompiledLaneFrame &prepare_initial(
     const ObservationLaneBatchView lanes,
@@ -94,7 +70,6 @@ struct ExactStepLaneWorkspace {
   CompiledLaneExecutor executor;
   ExactLaneSourceState source_state;
   std::vector<double> root_values;
-  std::vector<ExactStepLaneInput> step_inputs;
   std::vector<double> trigger_weights;
   std::vector<double> input_values;
   std::vector<double> terminal_times;

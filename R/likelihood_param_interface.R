@@ -471,7 +471,12 @@ prepare_data <- function(structure, data_df, compress = FALSE) {
 #' @export
 make_context <- function(structure, diagnostics = FALSE) {
   prep <- structure$prep
+  parameters <- par_names(structure)
+  layout <- prep$parameter_layout
+  index <- match(prep$parameter_lookup[layout], parameters, nomatch = 0L)
   structure(list(
+    parameters = parameters,
+    parameter_index = matrix(index, nrow(layout)),
     cpp = semantic_make_likelihood_context_prep_cpp(prep, isTRUE(diagnostics)),
     outcome_labels = unique(names(prep$outcomes)),
     observed_outcome_labels = Reduce(
@@ -588,6 +593,7 @@ response_probabilities <- function(context, parameters, include_na = TRUE) {
 #'   Use [prepare_data()] and [build_param_matrix()] for the same model.
 #'   Evaluation assumes matching layouts and valid parameters and does not
 #'   repeat preparation checks.
+#' @seealso [log_likelihood_gradient()] for derivatives with respect to the parameters.
 #' @examples
 #' spec <- race_spec()
 #' spec <- add_accumulator(spec, "A", "lognormal")
@@ -621,4 +627,70 @@ log_likelihood <- function(context,
   } else {
     value
   }
+}
+
+#' Log-likelihood and its gradient
+#'
+#' Evaluate the same trials as [log_likelihood()] and differentiate with
+#' respect to the natural parameters supplied to [build_param_matrix()].
+#'
+#' @inheritParams log_likelihood
+#' @param by Use \code{"parameter"} to combine contributions to each name in
+#'   [par_names()], including shared parameters. Use \code{"cell"} for the
+#'   derivative with respect to each entry of the input matrix.
+#' @return A list with \code{log_likelihood} and \code{gradient}. By default
+#'   the gradient is a named vector. With \code{sum = FALSE}, each trial has
+#'   one row and each parameter has one column. Cell gradients have the same
+#'   layout as \code{parameters}. For compressed data, sums include trial
+#'   multiplicities and trial-wise results follow the original trial order.
+#' @details The parameter gradient corresponds to shifting all cells sharing
+#'   a name by the same amount. For regression models, use cell gradients
+#'   and apply the chain rule through the link and design matrix.
+#'
+#'   Derivatives follow the active branch of the race. A trial assigned a
+#'   constant likelihood contributes zero. At a support boundary a two-sided
+#'   derivative need not exist. The score differentiates the probability
+#'   integrals, including moving limits, to numerical integration accuracy.
+#' @examples
+#' model <- race_spec() |>
+#'   add_accumulator("A", "lognormal") |>
+#'   add_outcome("win", "A") |>
+#'   finalize_model()
+#' ctx <- make_context(model)
+#' data <- prepare_data(model, data.frame(trials = 1:2, R = "win", rt = c(.4, .7)))
+#' params <- build_param_matrix(model, c(m = -.8, s = .3, t0 = .1), 2)
+#' log_likelihood_gradient(ctx, data, params)
+#' @export
+log_likelihood_gradient <- function(context, data, parameters, ok = NULL,
+                                    sum = TRUE, min_ll = log(1e-10),
+                                    by = c("parameter", "cell")) {
+  by <- match.arg(by)
+  index <- context$parameter_index
+  if (!identical(ncol(parameters), ncol(index)) || nrow(parameters) != nrow(data) ||
+      !is.double(parameters)) {
+    stop("Use a parameter matrix matching the model and prepared data.")
+  }
+  n <- nrow(parameters) %/% nrow(index)
+  if (!is.null(ok) && length(ok) != n) stop("Supply one ok flag per prepared trial.")
+  out <- semantic_gradient_cpp(context$cpp, parameters, data, ok, min_ll)
+  expand <- attr(data, "expand", exact = TRUE)
+  ll <- out$log_likelihood
+  if (length(expand)) ll <- ll[expand]
+  g <- out$gradient
+  if (by == "parameter") {
+    g <- semantic_parameter_gradient_cpp(g, index, length(context$parameters))
+    colnames(g) <- context$parameters
+    if (length(expand)) {
+      if (sum) g <- g * tabulate(expand, n)
+      else g <- g[expand, , drop = FALSE]
+    }
+    if (sum) g <- colSums(g)
+  } else {
+    colnames(g) <- colnames(parameters)
+    if (length(expand)) {
+      if (sum) g <- g * rep(tabulate(expand, n), each = nrow(index))
+      else g <- g[as.vector(outer(seq_len(nrow(index)), (expand - 1L) * nrow(index), "+")), , drop = FALSE]
+    }
+  }
+  list(log_likelihood = if (sum) base::sum(ll) else ll, gradient = g)
 }

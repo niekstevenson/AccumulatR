@@ -249,19 +249,16 @@ inline void exact_ranked_loglik_lanes(
     const std::size_t count, const double min_ll,
     ExactStepLaneWorkspace *workspace, std::vector<double> *out) {
   out->assign(count, 0.0);
-  auto &inputs = workspace->step_inputs;
-  inputs.resize(count);
   for (const auto &trigger : plan.trigger_state_table.states) {
     const auto *started = exact_compiled_trigger_shared_started(plan, trigger);
     if (!trigger.weight_terms.empty()) {
       exact_compiled_trigger_state_weights_lanes(plan, lanes, count, trigger, &workspace->trigger_weights);
     }
-    for (std::size_t lane = 0; lane < count; ++lane) {
-      inputs[lane] = ExactStepLaneInput{&lanes[lane].params, started,
-          exact_trial_view_rt(lanes[lane].observation, plan.observation_time_slots.size() - 1U)};
-    }
-    auto &frame = workspace->prepare(inputs.data(), count);
-    for (std::size_t rank = 0; rank + 1U < plan.observation_time_slots.size(); ++rank) {
+    auto &source = workspace->source_state;
+    source.bind_matrix(*lanes[0].params.matrix, started, count);
+    for (std::size_t lane = 0; lane < count; ++lane) source.bind_lane(lane, lanes[lane].params);
+    auto &frame = workspace->executor.lanes.top(count);
+    for (std::size_t rank = 0; rank < plan.observation_time_slots.size(); ++rank) {
       const auto slot = plan.observation_time_slots[rank];
       for (std::size_t lane = 0; lane < count; ++lane) {
         frame.time_values[slot * frame.stride + lane] = exact_trial_view_rt(lanes[lane].observation, rank);

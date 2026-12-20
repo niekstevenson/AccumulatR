@@ -67,8 +67,14 @@ testthat::test_that("shared latent completions can precede time zero", {
   a <- c(0.2, 0.7, 1.1)
   b <- a + 0.3
   expected <- exp(-a - b - 0.5) * (exp(a) - exp(-0.5))
-  testthat::expect_equal(as.numeric(joint_source_density(spec,
-    data.frame(R = "A", rt = a, R2 = "B", rt2 = b))), expected, tolerance = 1e-7)
+  model <- finalize_model(spec)
+  data <- prepare_data(model, data.frame(trials = 1:3, R = "A", rt = a, R2 = "B", rt2 = b))
+  params <- build_param_matrix(model, c(shape = 1, rate = 1, t0 = 0), 3)
+  score <- log_likelihood_gradient(make_context(model), data, params, sum = FALSE, by = "cell")
+  testthat::expect_equal(exp(score$log_likelihood), expected, tolerance = 1e-7)
+  inv <- 1 / expm1(a + 0.5)
+  testthat::expect_equal(score$gradient[, "t0"], as.vector(rbind(1 - inv, -inv, 1)),
+    tolerance = 1e-6)
 })
 
 testthat::test_that("ranked choices retain their guards across motor stages", {

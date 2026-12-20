@@ -31,7 +31,7 @@ struct LikelihoodAPI {
 inline const LikelihoodAPI &likelihood_api() {
   using Getter = const LikelihoodAPI *(*)();
   static const auto get = reinterpret_cast<Getter>(
-      R_GetCCallable("AccumulatR", "likelihood_api"));
+      R_GetCCallable("AccumulatR", "likelihood_api_2"));
   return *get();
 }
 

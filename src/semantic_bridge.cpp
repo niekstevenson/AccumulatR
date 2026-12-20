@@ -289,7 +289,7 @@ void accumulatr_register_ccallables(DllInfo *dll) {
   R_RegisterCCallable("AccumulatR", "prepare_independent_race",
                       reinterpret_cast<DL_FUNC>(prepare_independent_race));
   R_RegisterCCallable(
-      "AccumulatR", "likelihood_api",
+      "AccumulatR", "likelihood_api_2",
       reinterpret_cast<DL_FUNC>(prepared_likelihood_api));
 }
 

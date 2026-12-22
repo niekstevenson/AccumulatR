@@ -56,7 +56,9 @@ and apply the chain rule through the link and design matrix.
 Derivatives follow the active branch of the race. A trial assigned a
 constant likelihood contributes zero. At a support boundary a two-sided
 derivative need not exist. The score differentiates the probability
-integrals, including moving limits, to numerical integration accuracy.
+integrals, including moving limits. The \code{gradient_rtol} argument of
+\code{\link[=make_context]{make_context()}} controls refinement of each integral. The error in an
+individual derivative can be larger.
 }
 \examples{
 model <- race_spec() |>

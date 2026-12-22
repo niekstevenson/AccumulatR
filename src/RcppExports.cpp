@@ -11,14 +11,15 @@ Rcpp::Rostream<false>& Rcpp::Rcerr = Rcpp::Rcpp_cerr_get();
 #endif
 
 // semantic_make_likelihood_context_prep_cpp
-SEXP semantic_make_likelihood_context_prep_cpp(SEXP prepSEXP, SEXP diagnosticsSEXP);
-RcppExport SEXP _AccumulatR_semantic_make_likelihood_context_prep_cpp(SEXP prepSEXPSEXP, SEXP diagnosticsSEXPSEXP) {
+SEXP semantic_make_likelihood_context_prep_cpp(SEXP prepSEXP, SEXP diagnosticsSEXP, double gradient_rtol);
+RcppExport SEXP _AccumulatR_semantic_make_likelihood_context_prep_cpp(SEXP prepSEXPSEXP, SEXP diagnosticsSEXPSEXP, SEXP gradient_rtolSEXP) {
 BEGIN_RCPP
     Rcpp::RObject rcpp_result_gen;
     Rcpp::RNGScope rcpp_rngScope_gen;
     Rcpp::traits::input_parameter< SEXP >::type prepSEXP(prepSEXPSEXP);
     Rcpp::traits::input_parameter< SEXP >::type diagnosticsSEXP(diagnosticsSEXPSEXP);
-    rcpp_result_gen = Rcpp::wrap(semantic_make_likelihood_context_prep_cpp(prepSEXP, diagnosticsSEXP));
+    Rcpp::traits::input_parameter< double >::type gradient_rtol(gradient_rtolSEXP);
+    rcpp_result_gen = Rcpp::wrap(semantic_make_likelihood_context_prep_cpp(prepSEXP, diagnosticsSEXP, gradient_rtol));
     return rcpp_result_gen;
 END_RCPP
 }
@@ -130,7 +131,7 @@ END_RCPP
 }
 
 static const R_CallMethodDef CallEntries[] = {
-    {"_AccumulatR_semantic_make_likelihood_context_prep_cpp", (DL_FUNC) &_AccumulatR_semantic_make_likelihood_context_prep_cpp, 2},
+    {"_AccumulatR_semantic_make_likelihood_context_prep_cpp", (DL_FUNC) &_AccumulatR_semantic_make_likelihood_context_prep_cpp, 3},
     {"_AccumulatR_semantic_complexity_metrics_context_cpp", (DL_FUNC) &_AccumulatR_semantic_complexity_metrics_context_cpp, 1},
     {"_AccumulatR_semantic_loglik_context_cpp", (DL_FUNC) &_AccumulatR_semantic_loglik_context_cpp, 5},
     {"_AccumulatR_semantic_gradient_cpp", (DL_FUNC) &_AccumulatR_semantic_gradient_cpp, 5},

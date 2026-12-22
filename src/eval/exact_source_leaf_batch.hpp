@@ -1,25 +1,16 @@
 #pragma once
 
-#include <boost/math/special_functions/gamma.hpp>
-
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <vector>
 
-#include "exact_source_math.hpp"
+#include "leaf_gradient.hpp"
 #include "lane_math.hpp"
 
 namespace accumulatr::eval {
 namespace detail {
-
-using GammaPolicy = boost::math::policies::policy<
-    boost::math::policies::domain_error<boost::math::policies::ignore_error>,
-    boost::math::policies::overflow_error<boost::math::policies::ignore_error>,
-    boost::math::policies::underflow_error<boost::math::policies::ignore_error>,
-    boost::math::policies::evaluation_error<boost::math::policies::ignore_error>,
-    boost::math::policies::promote_double<false>>;
 
 struct SourceLaneFill {
   void resize(const std::size_t count, const std::uint8_t requested_mask) {
@@ -52,6 +43,31 @@ struct SourceLaneFill {
   std::vector<double> pdf;
   std::vector<double> cdf;
   std::vector<double> survival;
+};
+
+// In a product, each factor contributes its own log derivative. Write
+// directly to the original matrix rows, including repeated factors.
+struct LeafScore {
+  const int *rows;
+  double *out;
+  int stride;
+  bool free_q;
+  double floor;
+
+  template<int N, std::uint8_t Mask>
+  void add(std::size_t lane, double q, const ExactSourceFill &fill, const gradient::Partial &p) const {
+    constexpr bool survival = Mask == kLeafChannelSurvival;
+    // Test the floor on the forward value. Use the stable tail for division.
+    if constexpr (Mask != kLeafChannelCdf)
+      if ((survival ? fill.survival : fill.pdf) < floor) return;
+    const double value = (1 - q) * p.value + (survival ? q : 0);
+    if (!(value > 0) || !std::isfinite(value)) return;
+    auto *g = out + rows[lane];
+    if (free_q) *g += (double(survival) - p.value) / value;
+    g[stride] -= (1 - q) * p.elapsed / value;
+    for (int j = 0; j < N; ++j)
+      g[(j + 2) * stride] += (1 - q) * p.p[j] / value;
+  }
 };
 
 struct PreparedSourceLeafBatch {
@@ -94,6 +110,7 @@ struct PreparedSourceLeafBatch {
     return work.data() + plane * work_stride;
   }
 
+  LeafScore score{};
   std::size_t count{0U};
   std::size_t work_stride{0U};
   std::vector<double> values;
@@ -159,7 +176,7 @@ inline void finish_normal_cdf_lanes(
   }
 }
 
-template <std::uint8_t Mask>
+template <std::uint8_t Mask, bool Score = false>
 inline void evaluate_lognormal_leaf_batch(
     PreparedSourceLeafBatch *input,
     SourceLaneFill *out) {
@@ -196,12 +213,19 @@ inline void evaluate_lognormal_leaf_batch(
                    : 0.0,
           need_cdf ? cdf[i] : 0.0,
           q[i]);
+      if constexpr (Score) {
+        constexpr bool survival = Mask == kLeafChannelSurvival;
+        const double prob = need_pdf ? 0 : survival ?
+            finish_normal_cdf(-factors[i], exponentials[i]) : cdf[i];
+        input->score.add<2, Mask>(i, q[i], fill, gradient::lognormal_partials(
+            x, sdlog[i], z[i], exponentials[i], prob, need_pdf, survival));
+      }
     }
     source_lane_store_fill_masked<Mask>(out, i, fill);
   }
 }
 
-template <std::uint8_t Mask, bool WideStart>
+template <std::uint8_t Mask, bool WideStart, bool Score = false>
 inline void evaluate_lba_leaf_group(
     PreparedSourceLeafBatch *input,
     const std::size_t *positions,
@@ -261,6 +285,8 @@ inline void evaluate_lba_leaf_group(
     }
     double base_pdf = 0.0;
     double base_cdf = 0.0;
+    gradient::Endpoint lo, hi;
+    double diff;
     if constexpr (WideStart) {
       const double zs = x[i] * sv[i];
       const double xx = B[i] - x[i] * v[i];
@@ -275,8 +301,13 @@ inline void evaluate_lba_leaf_group(
       const bool right_tail = xx > 0.0;
       const double low = right_tail ? -factors[2U * count + lane] * exponentials[2U * count + lane] : cdf_z_max;
       const double high = right_tail ? -factors[count + lane] * exponentials[count + lane] : cdf_z;
+      const double mass = right_tail ? low - high : high - low;
+      if constexpr (Score) {
+        lo = {pdf_z_max, finish_normal_cdf(-factors[2U * count + lane], exponentials[2U * count + lane])};
+        hi = {pdf_z, finish_normal_cdf(-factors[count + lane], exponentials[count + lane])};
+        diff = mass;
+      }
       if constexpr (need_pdf) {
-        const double mass = right_tail ? low - high : high - low;
         base_pdf = (v[i] * mass + sv[i] * (pdf_z_max - pdf_z)) / (A[i] * denom);
       }
       if constexpr (need_cdf) {
@@ -286,6 +317,12 @@ inline void evaluate_lba_leaf_group(
             (zs * (pdf_z_max - pdf_z) + normal_terms) / (A[i] * denom));
       }
     } else {
+      if constexpr (Score) {
+        lo = {kInverseSqrtTwoPi * exponentials[count + lane],
+              need_cdf ? finish_normal_cdf(-factors[count + lane], exponentials[count + lane]) : 0};
+        hi = {};
+        diff = 0;
+      }
       if constexpr (need_pdf) {
         const double normal_pdf =
             kInverseSqrtTwoPi * exponentials[count + lane];
@@ -297,13 +334,18 @@ inline void evaluate_lba_leaf_group(
             (1.0 - cdf[count + lane]) / denom);
       }
     }
-    source_lane_store_fill_masked<Mask>(
-        out, i,
-        exact_source_finish_base_fill<Mask>(base_pdf, base_cdf, q[i]));
+    const auto fill = exact_source_finish_base_fill<Mask>(base_pdf, base_cdf, q[i]);
+    if constexpr (Score) {
+      auto d = gradient::lba_partials(x[i], v[i], B[i], A[i], sv[i], need_pdf,
+                                      cdf[lane], exponentials[lane], lo, hi, diff);
+      if constexpr (Mask == kLeafChannelSurvival) d = gradient::complement(d);
+      input->score.add<4, Mask>(i, q[i], fill, d);
+    }
+    source_lane_store_fill_masked<Mask>(out, i, fill);
   }
 }
 
-template <std::uint8_t Mask>
+template <std::uint8_t Mask, bool Score = false>
 inline void evaluate_lba_leaf_batch(
     PreparedSourceLeafBatch *input,
     SourceLaneFill *out) {
@@ -325,17 +367,17 @@ inline void evaluate_lba_leaf_batch(
     }
   }
   if (wide_count != 0U) {
-    evaluate_lba_leaf_group<Mask, true>(
+    evaluate_lba_leaf_group<Mask, true, Score>(
         input, input->positions.data(), wide_count, out);
   }
   const std::size_t point_count = input->count - point_begin;
   if (point_count != 0U) {
-    evaluate_lba_leaf_group<Mask, false>(
+    evaluate_lba_leaf_group<Mask, false, Score>(
         input, input->positions.data() + point_begin, point_count, out);
   }
 }
 
-template <std::uint8_t Mask>
+template <std::uint8_t Mask, bool Score = false>
 inline void evaluate_exgauss_leaf_batch(
     PreparedSourceLeafBatch *input,
     SourceLaneFill *out) {
@@ -368,6 +410,11 @@ inline void evaluate_exgauss_leaf_batch(
       auto fill = exact_source_finish_base_fill<Mask>(pdf, -std::expm1(log_survival), q);
       if constexpr ((Mask & kLeafChannelSurvival) != 0U)
         fill.survival = clamp_probability(q + (1.0 - q) * std::exp(log_survival));
+      if constexpr (Score) {
+        auto p = gradient::Exgauss(mu[i], sigma[i], tau[i]).evaluate(x[i], sigma[i], tau[i], need_pdf);
+        if constexpr (Mask == kLeafChannelCdf) p = gradient::complement(p);
+        input->score.add<3, Mask>(i, q, fill, p);
+      }
       source_lane_store_fill_masked<Mask>(out, i, fill);
     } else {
       input->positions[count++] = i;
@@ -402,16 +449,24 @@ inline void evaluate_exgauss_leaf_batch(
     if (std::signbit(tail_factors[lane])) x_tail += exponentials[extra_exponential++];
     const double inverse_mass = input->normalizer()[i];
     const double pdf = need_pdf ? (x_tail * inverse_mass) / tau[i] : 0.0;
-    const double survival = need_cdf ? (finish_normal_cdf(factors[lane], exponentials[lane])
-                                        + x_tail) * inverse_mass : 0.0;
+    const double mass = need_cdf ? finish_normal_cdf(factors[lane], exponentials[lane]) + x_tail : 0;
+    const double survival = mass * inverse_mass;
     auto fill = exact_source_finish_base_fill<Mask>(pdf, 1.0 - survival, q[i]);
     if constexpr ((Mask & kLeafChannelSurvival) != 0U)
       fill.survival = clamp_probability(q[i] + (1.0 - q[i]) * survival);
+    if constexpr (Score) {
+      const gradient::Exgauss clock(mu[i], sigma[i], tau[i]);
+      const double z = (x[i] - mu[i]) / sigma[i];
+      auto p = clock.derivatives(sigma[i], tau[i], z, need_pdf, inverse_mass,
+          {mass, x_tail, kInverseSqrtTwoPi * exponentials[lane]});
+      if constexpr (Mask == kLeafChannelCdf) p = gradient::complement(p);
+      input->score.add<3, Mask>(i, q[i], fill, p);
+    }
     source_lane_store_fill_masked<Mask>(out, i, fill);
   }
 }
 
-template <std::uint8_t Mask>
+template <std::uint8_t Mask, bool Score = false>
 inline void evaluate_rdm_degenerate_group(
     PreparedSourceLeafBatch *input,
     const std::size_t *positions,
@@ -461,8 +516,9 @@ inline void evaluate_rdm_degenerate_group(
     if constexpr (need_pdf) {
       base_pdf = safe_density(pdf_factors[lane] * exponentials[lane]);
     }
+    double tail = 0;
     if constexpr (need_cdf) {
-      double tail = tail_factors[lane] * exponentials[lane];
+      tail = tail_factors[lane] * exponentials[lane];
       if (std::signbit(tail_factors[lane])) {
         const double inv_s = 1.0 / s[i];
         tail += std::exp(2.0 * B[i] * inv_s * rdm_clamp_drift(v[i] * inv_s));
@@ -470,13 +526,21 @@ inline void evaluate_rdm_degenerate_group(
       base_cdf = clamp_probability(
           finish_normal_cdf(normal_factors[lane], exponentials[lane]) + tail);
     }
-    source_lane_store_fill_masked<Mask>(
-        out, i,
-        exact_source_finish_base_fill<Mask>(base_pdf, base_cdf, q[i]));
+    const auto fill = exact_source_finish_base_fill<Mask>(base_pdf, base_cdf, q[i]);
+    if constexpr (Score) {
+      constexpr bool survival = Mask == kLeafChannelSurvival;
+      const double inv = 1 / s[i];
+      const double normal = need_cdf ? finish_normal_cdf(
+          survival ? -normal_factors[lane] : normal_factors[lane], exponentials[lane]) : 0;
+      input->score.add<4, Mask>(i, q[i], fill, gradient::rdm_partials(
+          x[i], v[i], B[i] * inv, 0, s[i], rdm_clamp_drift(v[i] * inv), std::sqrt(x[i]),
+          need_pdf, survival, {kInverseSqrtTwoPi * exponentials[lane], normal, tail}, {}, 0));
+    }
+    source_lane_store_fill_masked<Mask>(out, i, fill);
   }
 }
 
-template <std::uint8_t Mask>
+template <std::uint8_t Mask, bool Score = false>
 inline void evaluate_rdm_regular_group(
     PreparedSourceLeafBatch *input,
     const std::size_t *positions,
@@ -553,10 +617,11 @@ inline void evaluate_rdm_regular_group(
           (gaussian_difference / sqrt_x[lane] + l * normal_difference) /
           (2.0 * a));
     }
+    double tail_a = 0, tail_b = 0;
     if constexpr (need_cdf) {
       const double k = k_values[lane];
-      double tail_a = tail_factors[lane] * exponentials[lane];
-      double tail_b = tail_factors[count + lane] * exponentials[count + lane];
+      tail_a = tail_factors[lane] * exponentials[lane];
+      tail_b = tail_factors[count + lane] * exponentials[count + lane];
       // Normal symmetry covers negative w without taking a logarithm.
       if (std::signbit(tail_factors[lane])) {
         tail_a += std::exp(2.0 * l * (k - a));
@@ -572,13 +637,22 @@ inline void evaluate_rdm_regular_group(
       base_cdf = clamp_probability(
           1.0 - 0.5 * (normal_a + normal_b) + (t1 + t2 + t4) / (2.0 * a));
     }
-    source_lane_store_fill_masked<Mask>(
-        out, i,
-        exact_source_finish_base_fill<Mask>(base_pdf, base_cdf, q[i]));
+    const auto fill = exact_source_finish_base_fill<Mask>(base_pdf, base_cdf, q[i]);
+    if constexpr (Score) {
+      constexpr bool survival = Mask == kLeafChannelSurvival;
+      input->score.add<4, Mask>(i, q[i], fill, gradient::rdm_partials(
+          x[i], v[i], B[i] / s[i], 2 * a, s[i], l, sqrt_x[lane], need_pdf, survival,
+          {kInverseSqrtTwoPi * exponentials[lane],
+           survival ? normal_a : finish_normal_cdf(-factors[lane], exponentials[lane]), tail_a},
+          {kInverseSqrtTwoPi * exponentials[count + lane],
+           survival ? normal_b : finish_normal_cdf(-factors[count + lane], exponentials[count + lane]), tail_b},
+          normal_difference));
+    }
+    source_lane_store_fill_masked<Mask>(out, i, fill);
   }
 }
 
-template <std::uint8_t Mask>
+template <std::uint8_t Mask, bool Score = false>
 inline void evaluate_rdm_leaf_batch(
     PreparedSourceLeafBatch *input,
     SourceLaneFill *out) {
@@ -600,34 +674,34 @@ inline void evaluate_rdm_leaf_batch(
     }
   }
   if (regular_count != 0U) {
-    evaluate_rdm_regular_group<Mask>(
+    evaluate_rdm_regular_group<Mask, Score>(
         input, input->positions.data(), regular_count, out);
   }
   const std::size_t degenerate_count = input->count - degenerate_begin;
   if (degenerate_count != 0U) {
-    evaluate_rdm_degenerate_group<Mask>(
+    evaluate_rdm_degenerate_group<Mask, Score>(
         input, input->positions.data() + degenerate_begin,
         degenerate_count, out);
   }
 }
 
-template <leaf::DistKind Kind, std::uint8_t Mask>
+template <leaf::DistKind Kind, std::uint8_t Mask, bool Score = false>
 // Keep one numerical kernel per distribution/mask rather than cloning it into
 // each lane-mapping and elapsed-time caller.
 [[gnu::noinline]] inline void evaluate_prepared_source_leaf_batch(
     PreparedSourceLeafBatch &input,
     SourceLaneFill *out) {
   if constexpr (Kind == leaf::DistKind::Lognormal) {
-    evaluate_lognormal_leaf_batch<Mask>(&input, out);
+    evaluate_lognormal_leaf_batch<Mask, Score>(&input, out);
     return;
   } else if constexpr (Kind == leaf::DistKind::Exgauss) {
-    evaluate_exgauss_leaf_batch<Mask>(&input, out);
+    evaluate_exgauss_leaf_batch<Mask, Score>(&input, out);
     return;
   } else if constexpr (Kind == leaf::DistKind::LBA) {
-    evaluate_lba_leaf_batch<Mask>(&input, out);
+    evaluate_lba_leaf_batch<Mask, Score>(&input, out);
     return;
   } else if constexpr (Kind == leaf::DistKind::RDM) {
-    evaluate_rdm_leaf_batch<Mask>(&input, out);
+    evaluate_rdm_leaf_batch<Mask, Score>(&input, out);
     return;
   }
   const auto *elapsed = input.elapsed();
@@ -649,6 +723,15 @@ template <leaf::DistKind Kind, std::uint8_t Mask>
         fill = exact_source_finish_base_fill<Mask>(kInverseSqrtTwoPi * e / p1[i], cdf, q[i]);
         if constexpr ((Mask & kLeafChannelSurvival) != 0U)
           if (z > 0) fill.survival = clamp_probability(q[i] + (1.0 - q[i]) * survival);
+        if constexpr (Score) {
+          constexpr bool pdf = Mask == kLeafChannelPdf;
+          const double f = pdf ? kInverseSqrtTwoPi * e / p1[i] : z > 0 ? survival : 1 - cdf;
+          const double g0 = lower > 0 ? 1 : std::exp(-0.5 * lower * lower);
+          auto p = gradient::normal_partials(p1[i], lower, z, mass, g0, e, f, pdf,
+                                             Mask == kLeafChannelSurvival);
+          if constexpr (Mask == kLeafChannelCdf) p.value = cdf;
+          input.score.add<2, Mask>(i, q[i], fill, p);
+        }
       }
       source_lane_store_fill_masked<Mask>(out, i, fill);
     }
@@ -659,16 +742,21 @@ template <leaf::DistKind Kind, std::uint8_t Mask>
       if (x > 0.0) {
         const double scale = 1.0 / p1[i];
         const double scaled = x / scale;
-        fill = exact_source_finish_base_fill<Mask>(
-            (Mask & kLeafChannelPdf) != 0U
-                ? boost::math::gamma_p_derivative(p0[i], scaled, GammaPolicy{}) / scale : 0.0,
-            (Mask & (kLeafChannelCdf | kLeafChannelSurvival)) != 0U
-                ? (scale > 0.0
-                       ? (p0[i] == 0.0 ? double(scaled > 0.0)
-                                      : boost::math::gamma_p(p0[i], scaled, GammaPolicy{}))
-                       : 0.0)
-                : 0.0,
-            q[i]);
+        constexpr bool pdf = (Mask & kLeafChannelPdf) != 0;
+        constexpr bool prob = (Mask & (kLeafChannelCdf | kLeafChannelSurvival)) != 0;
+        const double density = pdf || (Score && p0[i] != 0) ?
+            boost::math::gamma_p_derivative(p0[i], scaled, GammaPolicy{}) : 0;
+        const double cdf = prob && scale > 0 ?
+            (p0[i] == 0 ? double(scaled > 0) : boost::math::gamma_p(p0[i], scaled, GammaPolicy{})) : 0;
+        fill = exact_source_finish_base_fill<Mask>(pdf ? density / scale : 0, cdf, q[i]);
+        if constexpr (Score) {
+          constexpr bool survival = Mask == kLeafChannelSurvival;
+          const double f = pdf ? density / scale : !survival ? cdf : cdf < 0.5 ? 1 - cdf :
+              boost::math::gamma_q(p0[i], scaled, GammaPolicy{});
+          auto p = p0[i] == 0 ? gradient::Partial{} :
+              gradient::gamma_partials(x, p0[i], p1[i], scaled, density, f, pdf, survival);
+          input.score.add<2, Mask>(i, q[i], fill, p);
+        }
       }
       source_lane_store_fill_masked<Mask>(out, i, fill);
     }

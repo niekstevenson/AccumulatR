@@ -95,7 +95,7 @@ inline void evaluate_observation_lanes(
     const ObservationProbabilityPlan &observation,
     const ObservationLaneBatchView lanes,
     ObservationLaneWorkspace *workspace,
-  std::vector<double> *out) {
+    std::vector<double> *out, double *score = nullptr) {
   const auto lane_count = lanes.size;
   out->resize(lane_count);
   const auto &exact_plan =
@@ -131,7 +131,7 @@ inline void evaluate_observation_lanes(
           lanes,
           target,
           &exact_workspace,
-          &workspace->exact_values);
+          &workspace->exact_values, op_index == root_index ? score : nullptr);
       finish_log_density_lanes(
           workspace->exact_values.data(),
           lane_count,

@@ -103,7 +103,7 @@ inline void exact_unranked_target_density_lanes(
     const ObservationLaneBatchView lanes,
     const semantic::Index target_idx,
     ExactStepLaneWorkspace *workspace,
-    std::vector<double> *out) {
+    std::vector<double> *out, double *score = nullptr) {
   const auto lane_count = lanes.size;
   const auto &trigger_states = plan.trigger_state_table.states;
   out->resize(lane_count);
@@ -124,7 +124,7 @@ inline void exact_unranked_target_density_lanes(
         lane_count,
         target_idx,
         workspace,
-        out);
+        out, score);
     return;
   }
 

@@ -4,13 +4,18 @@
 \alias{make_context}
 \title{Build a compiled likelihood context from a model}
 \usage{
-make_context(structure, diagnostics = FALSE)
+make_context(structure, diagnostics = FALSE, gradient_rtol = 1e-08)
 }
 \arguments{
 \item{structure}{Finalized model structure.}
 
 \item{diagnostics}{If \code{TRUE}, collect model compilation statistics for
 \code{\link[=complexity_metrics]{complexity_metrics()}}.}
+
+\item{gradient_rtol}{Relative integration tolerance for \code{\link[=log_likelihood_gradient]{log_likelihood_gradient()}}.
+Larger values allow fewer subdivisions. For proposal construction,
+try \code{3e-4}. Integrals with singular endpoints retain a tolerance of
+\code{1e-8} or tighter. This setting leaves likelihood values unchanged.}
 }
 \value{
 An \code{accumulatr_context} object.

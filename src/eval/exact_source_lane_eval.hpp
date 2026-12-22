@@ -116,7 +116,7 @@ inline void source_lane_leaf_program_kind(
     const std::size_t count,
     ElapsedTime &elapsed_time,
     PreparedSourceLeafBatch *leaf_batch,
-    SourceLaneFill *out) {
+    SourceLaneFill *out, double *score) {
   if (lanes == nullptr && frame.source_lanes_identity) {
     prepare_source_leaf_batch<Kind, true>(
         source_program, workspace, frame, lanes, count,
@@ -126,7 +126,19 @@ inline void source_lane_leaf_program_kind(
         source_program, workspace, frame, lanes, count,
         elapsed_time, leaf_batch);
   }
-  evaluate_prepared_source_leaf_batch<Kind>(*leaf_batch, out);
+  if (!score) {
+    evaluate_prepared_source_leaf_batch<Kind>(*leaf_batch, out);
+  } else {
+    const auto leaf = workspace->source_state().leaf_batch(source_program.leaf_index);
+    leaf_batch->score = {leaf.physical_rows, score, leaf.nrow,
+        leaf.trigger_index >= 0 && leaf.shared_started[leaf.trigger_index] > 1,
+        workspace->source_state().factor_floor()};
+    if (out->mask == kLeafChannelPdf)
+      evaluate_prepared_source_leaf_batch<Kind, kLeafChannelPdf, true>(*leaf_batch, out);
+    else if (out->mask == kLeafChannelSurvival)
+      evaluate_prepared_source_leaf_batch<Kind, kLeafChannelSurvival, true>(*leaf_batch, out);
+    else evaluate_prepared_source_leaf_batch<Kind, kLeafChannelCdf, true>(*leaf_batch, out);
+  }
 }
 
 template <typename ElapsedTime>
@@ -138,38 +150,19 @@ inline void source_lane_leaf_program(
     const std::size_t count,
     ElapsedTime &&elapsed_time,
     PreparedSourceLeafBatch *leaf_batch,
-    SourceLaneFill *out) {
-  switch (static_cast<leaf::DistKind>(source_program.leaf_dist_kind)) {
-  case leaf::DistKind::Lognormal:
-    source_lane_leaf_program_kind<leaf::DistKind::Lognormal>(
-        source_program, workspace, frame, lanes, count,
-        elapsed_time, leaf_batch, out);
-    break;
-  case leaf::DistKind::Normal:
-    source_lane_leaf_program_kind<leaf::DistKind::Normal>(
-        source_program, workspace, frame, lanes, count,
-        elapsed_time, leaf_batch, out);
-    break;
-  case leaf::DistKind::Gamma:
-    source_lane_leaf_program_kind<leaf::DistKind::Gamma>(
-        source_program, workspace, frame, lanes, count,
-        elapsed_time, leaf_batch, out);
-    break;
-  case leaf::DistKind::Exgauss:
-    source_lane_leaf_program_kind<leaf::DistKind::Exgauss>(
-        source_program, workspace, frame, lanes, count,
-        elapsed_time, leaf_batch, out);
-    break;
-  case leaf::DistKind::LBA:
-    source_lane_leaf_program_kind<leaf::DistKind::LBA>(
-        source_program, workspace, frame, lanes, count,
-        elapsed_time, leaf_batch, out);
-    break;
-  case leaf::DistKind::RDM:
-    source_lane_leaf_program_kind<leaf::DistKind::RDM>(
-        source_program, workspace, frame, lanes, count,
-        elapsed_time, leaf_batch, out);
-    break;
+    SourceLaneFill *out, double *score = nullptr) {
+  const auto fill = [&](auto kind) {
+    source_lane_leaf_program_kind<decltype(kind)::value>(source_program, workspace,
+        frame, lanes, count, elapsed_time, leaf_batch, out, score);
+  };
+  using D = leaf::DistKind;
+  switch (static_cast<D>(source_program.leaf_dist_kind)) {
+  case D::Lognormal: return fill(std::integral_constant<D, D::Lognormal>{});
+  case D::Normal: return fill(std::integral_constant<D, D::Normal>{});
+  case D::Gamma: return fill(std::integral_constant<D, D::Gamma>{});
+  case D::Exgauss: return fill(std::integral_constant<D, D::Exgauss>{});
+  case D::LBA: return fill(std::integral_constant<D, D::LBA>{});
+  case D::RDM: return fill(std::integral_constant<D, D::RDM>{});
   }
 }
 
@@ -184,7 +177,7 @@ inline SourceLaneFill &evaluate_source_program_lanes(
     const std::uint8_t fill_mask,
     SourceLaneWorkspace *source_workspace,
     const std::size_t depth,
-    const double *origins = nullptr);
+    const double *origins = nullptr, double *score = nullptr);
 
 inline double source_program_support(
     const CompiledMathProgram &program, const semantic::Index id,
@@ -491,7 +484,7 @@ inline SourceLaneFill &evaluate_source_program_lanes(
     const std::uint8_t fill_mask,
     SourceLaneWorkspace *source_workspace,
     const std::size_t depth,
-    const double *origins) {
+    const double *origins, double *score) {
   auto &scratch = source_workspace->layer(depth);
   scratch.out.resize(count, fill_mask);
   if (source_program_id == semantic::kInvalidIndex || count == 0U) {
@@ -530,7 +523,7 @@ inline SourceLaneFill &evaluate_source_program_lanes(
                          : times[i] - leaf.onset(row) - leaf.t0(row);
         },
         &scratch.leaf_batch,
-        &scratch.out);
+        &scratch.out, score);
     if (const double floor = workspace->source_state().factor_floor(); floor > 0) {
       if (fill_mask & kLeafChannelPdf)
         for (auto &pdf : scratch.out.pdf) pdf = std::max(pdf, floor);
@@ -603,7 +596,7 @@ inline SourceLaneFill &evaluate_source_program_cached_lanes(
     const std::uint8_t fill_mask,
     const semantic::Index cache_slot,
     SourceLaneWorkspace *source_workspace,
-    SourceLaneFill *out) {
+    SourceLaneFill *out, double *score = nullptr) {
   if (source_program_id == semantic::kInvalidIndex) {
     out->assign(count, fill_mask);
     return *out;
@@ -612,7 +605,8 @@ inline SourceLaneFill &evaluate_source_program_cached_lanes(
     out->resize(0U, fill_mask);
     return *out;
   }
-  if (cache_slot == semantic::kInvalidIndex) {
+  // The cache holds values only. Repeated factors each contribute a log derivative.
+  if (score || cache_slot == semantic::kInvalidIndex) {
     return evaluate_source_program_lanes(
         program,
         source_program_id,
@@ -623,7 +617,7 @@ inline SourceLaneFill &evaluate_source_program_cached_lanes(
         count,
         fill_mask,
         source_workspace,
-        1U);
+        1U, nullptr, score);
   }
   out->resize(count, fill_mask);
   auto &scratch = source_workspace->layer(0U);

@@ -99,13 +99,13 @@ inline void evaluate_exact_outcome_density_lanes(
     const std::size_t lane_count,
     const semantic::Index target_idx,
     ExactStepLaneWorkspace *workspace,
-    std::vector<double> *out) {
+    std::vector<double> *out, double *score = nullptr) {
   const auto root_id = plan.compiled_outcomes[
       static_cast<std::size_t>(target_idx)].total_probability_root_id;
   const auto &root = plan.compiled_math.roots[static_cast<std::size_t>(root_id)];
   const auto &execution = root.execution;
   evaluate_compiled_lane_root(
-      plan, root_id, &workspace->executor, frame, lane_count, out);
+      plan, root_id, &workspace->executor, frame, lane_count, out, 0U, score);
   if (execution.kind != CompiledMathExecutionKind::SourceProduct) {
     for (auto &value : *out) value = safe_density(value);
   }

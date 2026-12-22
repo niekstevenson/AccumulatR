@@ -293,6 +293,7 @@ inline CompiledMathSourceProductOps compile_source_product_ops_for_factor_span(
   const auto offset = static_cast<semantic::Index>(
       program->source_product_ops.size());
   std::size_t pdf_count = 0U;
+  bool observed_leaves = !factors.empty();
   for (semantic::Index i = 0; i < factors.size; ++i) {
     const auto factor_pos =
         static_cast<std::size_t>(factors.offset + i);
@@ -316,13 +317,16 @@ inline CompiledMathSourceProductOps compile_source_product_ops_for_factor_span(
     op.fill_channel_mask = value_mask;
     program->source_product_ops.push_back(op);
     pdf_count += factor.kind == CompiledMathNodeKind::SourcePdf;
+    observed_leaves = observed_leaves && value_mask && op.time_cap_id < 0 &&
+        op.time_id == int(CompiledMathTimeSlot::Observed) &&
+        program->source_programs[program_id].kind == CompiledMathSourceProductProgramKind::LeafAbsolute;
   }
   return CompiledMathSourceProductOps{
       offset,
       static_cast<semantic::Index>(
           program->source_product_ops.size() -
           static_cast<std::size_t>(offset)),
-      pdf_count > 1U};
+      pdf_count > 1U, observed_leaves};
 }
 
 inline void compile_source_product_execution_ops(

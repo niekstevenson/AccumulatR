@@ -461,6 +461,10 @@ prepare_data <- function(structure, data_df, compress = FALSE) {
 #' @param structure Finalized model structure.
 #' @param diagnostics If `TRUE`, collect model compilation statistics for
 #'   [complexity_metrics()].
+#' @param gradient_rtol Relative integration tolerance for [log_likelihood_gradient()].
+#'   Larger values allow fewer subdivisions. For proposal construction,
+#'   try `3e-4`. Integrals with singular endpoints retain a tolerance of
+#'   `1e-8` or tighter. This setting leaves likelihood values unchanged.
 #' @return An `accumulatr_context` object.
 #' @examples
 #' spec <- race_spec()
@@ -469,7 +473,7 @@ prepare_data <- function(structure, data_df, compress = FALSE) {
 #' structure <- finalize_model(spec)
 #' make_context(structure)
 #' @export
-make_context <- function(structure, diagnostics = FALSE) {
+make_context <- function(structure, diagnostics = FALSE, gradient_rtol = 1e-8) {
   prep <- structure$prep
   parameters <- par_names(structure)
   layout <- prep$parameter_layout
@@ -477,7 +481,7 @@ make_context <- function(structure, diagnostics = FALSE) {
   structure(list(
     parameters = parameters,
     parameter_index = matrix(index, nrow(layout)),
-    cpp = semantic_make_likelihood_context_prep_cpp(prep, isTRUE(diagnostics)),
+    cpp = semantic_make_likelihood_context_prep_cpp(prep, isTRUE(diagnostics), gradient_rtol),
     outcome_labels = unique(names(prep$outcomes)),
     observed_outcome_labels = Reduce(
       union,
@@ -650,7 +654,9 @@ log_likelihood <- function(context,
 #'   Derivatives follow the active branch of the race. A trial assigned a
 #'   constant likelihood contributes zero. At a support boundary a two-sided
 #'   derivative need not exist. The score differentiates the probability
-#'   integrals, including moving limits, to numerical integration accuracy.
+#'   integrals, including moving limits. The `gradient_rtol` argument of
+#'   [make_context()] controls refinement of each integral. The error in an
+#'   individual derivative can be larger.
 #' @examples
 #' model <- race_spec() |>
 #'   add_accumulator("A", "lognormal") |>

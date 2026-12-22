@@ -2,6 +2,7 @@
 
 #include <deque>
 #include <map>
+#include <optional>
 #include "gradient_tape.hpp"
 #include "leaf_gradient.hpp"
 
@@ -18,7 +19,8 @@ struct Factor {
   Value start, q;
   const double *base;
   double prefix;
-  Partial p;
+  Partial p, sum;
+  std::optional<Exgauss> exgauss;
 };
 
 struct Frame {
@@ -34,10 +36,10 @@ struct Workspace {
   std::vector<Value> observations;
   std::vector<double> numerator, denominator, normalization;
 
-  // Per evaluation, a terminal probability may recur across observations,
+  // Per evaluation, an integral can recur across observations,
   // trigger states and outcomes. Its partials use within-trial cell indices.
   struct Result { double value; std::vector<Tape::Edge> partials; };
-  std::map<std::vector<double>, Result> terminal;
+  std::map<std::vector<double>, Result> integrals;
   std::vector<double> key;
 
   Frame &frame(int depth) {
@@ -144,19 +146,21 @@ struct Evaluator {
     }
   }
 
-  Factor factor(const Source &s, Op channel) const {
+  [[gnu::always_inline]] Factor factor(const Source &s, Op channel) const {
     const auto kind = leaf::DistKind(s.leaf_dist_kind);
     const int offset = offsets[s.leaf_index];
     return {offset, leaf::dist_param_count(kind), kind, channel, delay(s), failure(s.leaf_index),
-            matrix.base + row + offset + 2 * matrix.nrow, 0, {}};
+            matrix.base + row + offset + 2 * matrix.nrow, 0, {}, {}};
   }
 
-  Partial channel(const Factor &f, double x) const {
+  [[gnu::always_inline]] Partial channel(const Factor &f, double x) const {
     const bool pdf = f.channel == Op::SourcePdf;
     const bool survival = f.channel == Op::SourceSurvival;
     if (!(x > 0) || (f.q.id < 0 && f.q.x == 1)) return {double(survival), 0, {}};
     if (std::isinf(x)) return {pdf ? 0 : survival ? f.q.x : 1 - f.q.x, 0, {}, pdf ? 0. : survival ? 1. : -1.};
-    auto p = partials(f.kind, x, f.base, matrix.nrow, pdf, survival);
+    auto p = f.exgauss ? f.exgauss->evaluate(x, f.base[matrix.nrow], f.base[2 * matrix.nrow], pdf)
+                       : partials(f.kind, x, f.base, matrix.nrow, pdf, survival);
+    if (f.exgauss && !survival && !pdf) p = complement(p);
     if (pdf && (!(p.value >= 0) || !std::isfinite(p.value))) return {};
     p.dq = double(survival) - p.value;
     p.value = (1 - f.q.x) * p.value + (survival ? f.q.x : 0);
@@ -164,45 +168,77 @@ struct Evaluator {
     return p;
   }
 
-  double propagate(const Factor &f, const Partial &p, double weight) {
+  [[gnu::always_inline]] double propagate(const Factor &f, const Partial &p, double weight = 1) {
     const double scale = weight * (1 - f.q.x);
     for (int j = 0; j < f.parameters; ++j)
       tape.edge(f.index + (j + 2) * leaves, scale * p.p[j]);
-    if (f.q.id >= 0) tape.edge(f.q.id, weight * p.dq);
+    tape.edge(f.q.id, weight * p.dq);
     return scale * p.elapsed;
   }
 
-  Value primitive(const Source &s, Value x, Op op) {
+  [[gnu::always_inline]] Value primitive(const Source &s, Value x, Op op) {
     const auto f = factor(s, op);
     auto p = channel(f, x.x);
-    tape.edge(x.id, propagate(f, p, 1));
+    tape.edge(x.id, propagate(f, p));
     return tape.finish(p.value);
   }
 
-  // A product of absolute clocks is the compiler's most common integrand.
-  // Fuse its reverse pass, including the sensitivity to the integration time.
-  Value product(std::vector<Factor> &factors, Time t) {
-    double value = 1;
+  // Prefix and suffix products keep derivatives at zero factors.
+  bool multiply(std::vector<Factor> &factors, Value origin, double offset, double &value) {
+    value = 1;
     for (auto &f : factors) {
       f.prefix = value;
-      f.p = channel(f, (t.origin.x - f.start.x) + t.offset.x);
-      if (f.p.value == 0 && f.q.id < 0) return 0;
+      f.p = channel(f, (origin.x - f.start.x) + offset);
+      if (f.p.value == 0 && f.q.id < 0 && f.p.elapsed == 0 &&
+          std::all_of(f.p.p, f.p.p + f.parameters, [](double d) { return d == 0; })) return false;
       value *= f.p.value;
     }
-    double suffix = 1, dt = 0, shift = 0;
-    for (auto i = factors.rbegin(); i != factors.rend(); ++i) {
-      const double d = propagate(*i, i->p, i->prefix * suffix);
-      if (i->start.id != t.origin.id) {
-        tape.edge(i->start.id, -d);
-        shift += d;
-      }
-      dt += d;
-      suffix *= i->p.value;
-    }
-    tape.edge(t.origin.id, shift);
-    tape.edge(t.offset.id, dt);
-    return tape.finish(value);
+    return true;
   }
+
+  // Accumulate the weighted derivatives of a product over a whole panel.
+  // Only the panel's inputs need edges on the reverse tape.
+  struct Product {
+    Evaluator &eval;
+    std::vector<Factor> &factors;
+    double da, db, dw;
+
+    void reset() {
+      da = db = dw = 0;
+      for (auto &f : factors) f.sum = {};
+    }
+
+    double point(Value origin, double offset, double weight, bool left, double width_scale) {
+      double value;
+      if (!eval.multiply(factors, origin, offset, value)) return 0;
+      double suffix = weight, dt = 0, shift = 0;
+      for (auto i = factors.rbegin(); i != factors.rend(); ++i) {
+        const double w = i->prefix * suffix;
+        for (int j = 0; j < i->parameters; ++j) i->sum.p[j] += w * i->p.p[j];
+        i->sum.dq += w * i->p.dq;
+        const double d = w * i->p.elapsed;
+        // A change in the shared origin cancels from elapsed time.
+        if (i->start.id != origin.id) {
+          i->sum.elapsed += d;
+          shift += d * (1 - i->q.x);
+        }
+        dt += d * (1 - i->q.x);
+        suffix *= i->p.value;
+      }
+      (left ? da : db) += shift;
+      dw += dt * width_scale;
+      return value;
+    }
+
+    Value finish(double sum, Value a, Value b, Value width) {
+      for (auto &f : factors)
+        eval.tape.edge(f.start.id, -eval.propagate(f, f.sum));
+      eval.tape.edge(a.id, da);
+      eval.tape.edge(b.id, db);
+      eval.tape.edge(width.id, dw);
+      return eval.tape.finish(sum);
+    }
+  };
 
   // Recurse on elapsed times for a chain of clocks. This keeps tiny spans
   // and their derivatives intact even if start + span rounds to start.
@@ -337,21 +373,27 @@ struct Evaluator {
           tape.sub(cdf(node.time_id, Op::SourceCdf), tape.complement(lo));
       return mass.x > 0 ? mass : Value(0);
     }
-    if (depth == 1 && kernel.translation_invariant &&
-        std::isinf(times[node.time_id].value()) && (node.aux_id < 0 || node.aux_id == int(CompiledMathTimeSlot::Zero))) {
+    const double upper = times[node.time_id].value();
+    if (depth == 1 && kernel.translation_invariant && kernel.cumulative_times.empty() &&
+        (std::isinf(upper) || plan.trigger_state_table.states.size() > 1) &&
+        (node.aux_id < 0 || node.aux_id == int(CompiledMathTimeSlot::Zero))) {
       auto &key = work.key;
       key.clear();
       key.push_back(node.integral_kernel_slot);
       key.push_back(node.aux_id);
+      key.push_back(upper);
+      key.push_back(double(node.kind));
       const auto &density = program.source_programs[kernel.density_measure];
-      const double anchor = node.aux_id < 0 ? delay(density).x : 0;
+      const double anchor = node.aux_id < 0 && std::isinf(upper) ? delay(density).x : 0;
       for (int i : kernel.cumulative_leaves) {
-        key.push_back(failure(i).x);
+        const Value q = failure(i);
+        key.push_back(q.x);
+        key.push_back(q.id);
         key.push_back(delay(program.source_programs[program.time_sources[i]]).x - anchor);
         const int n = leaf::dist_param_count(leaf::DistKind(plan.leaf_descriptors[i].dist_kind));
         for (int j = 0; j < n; ++j) key.push_back(param(i, j + 2).x);
       }
-      auto found = work.terminal.try_emplace(key);
+      auto found = work.integrals.try_emplace(key);
       auto &result = found.first->second;
       if (found.second) {
         const int mark = tape.nodes.size();
@@ -393,7 +435,11 @@ struct Evaluator {
         if (op.value_channel_mask & kLeafChannelCdf) factors.push_back(factor(s, Op::SourceCdf));
         if (op.value_channel_mask & kLeafChannelSurvival) factors.push_back(factor(s, Op::SourceSurvival));
       }
-      auto v = part.integrate(tape, [&](Time t) { return product(factors, t); });
+      for (auto &f : factors) {
+        if (f.kind == leaf::DistKind::Exgauss)
+          f.exgauss.emplace(f.base[0], f.base[matrix.nrow], f.base[2 * matrix.nrow]);
+      }
+      auto v = part.integrate(tape, Product{*this, factors});
       return node.kind == Op::ProbabilityIntegral ? probability(v) : v;
     }
     const auto saved = times[slot];
@@ -405,8 +451,41 @@ struct Evaluator {
     return node.kind == Op::ProbabilityIntegral ? probability(value) : value;
   }
 
+  // Record one operation per product inside sums and mixtures.
+  Value product(CompiledMathSourceProductOps ops, Time time, int depth) {
+    auto &factors = work.frame(depth).factors;
+    factors.clear();
+    for (int i = 0; i < ops.size; ++i) {
+      const auto &a = program.source_product_ops[ops.offset + i];
+      const auto &s = program.source_programs[a.source_product_program_id];
+      const auto op = a.value_channel_mask == kLeafChannelPdf ? Op::SourcePdf :
+          a.value_channel_mask == kLeafChannelSurvival ? Op::SourceSurvival : Op::SourceCdf;
+      factors.push_back(factor(s, op));
+    }
+    double value;
+    if (!multiply(factors, time.origin, time.offset.x, value)) return 0;
+    double suffix = 1, dt = 0, shift = 0;
+    for (auto f = factors.rbegin(); f != factors.rend(); ++f) {
+      const double d = propagate(*f, f->p, f->prefix * suffix);
+      // Cancel a moving onset before multiplying by singular densities.
+      if (f->start.id != time.origin.id) {
+        tape.edge(f->start.id, -d);
+        shift += d;
+      }
+      dt += d;
+      suffix *= f->p.value;
+    }
+    tape.edge(time.origin.id, shift);
+    tape.edge(time.offset.id, dt);
+    return tape.finish(value);
+  }
+
   Value root(int id, int depth = 0) {
     const auto &r = program.roots[id];
+    const auto &exec = r.execution;
+    if (exec.kind == CompiledMathExecutionKind::SourceProduct &&
+        exec.source_product_ops.observed_leaves && matrix.factor_floor == 0)
+      return product(exec.source_product_ops, times[0], depth);
     auto &values = work.frame(depth).values;
     values.resize(program.nodes.size());
     for (int j = 0; j < r.schedule.size; ++j) {

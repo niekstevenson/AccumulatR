@@ -84,6 +84,7 @@ struct NativeLikelihoodContext {
   ComponentMixturePlan component_mixture;
   std::vector<ComponentObservationPlan> observation_plans_by_component_code;
   bool observation_is_identity{false};
+  double gradient_rtol{1e-8};
   std::size_t global_leaf_count{0U};
   std::size_t outcome_count{0U};
   std::vector<semantic::Index> exact_variant_index_by_component_code;

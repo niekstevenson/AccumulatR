@@ -37,7 +37,22 @@ struct ObservationScheduleGroup {
   const ObservationProbabilityPlan *plan{nullptr};
   std::vector<ObservationScheduleEntry> entries;
   ObservationLaneBatch lanes;
+  bool fused_score{false};
 };
+
+// A product at one observed time has no intermediate adjoints. Its
+// log derivative can be accumulated while evaluating the factors.
+inline bool can_accumulate_score(
+    const ExactVariantPlan &plan, const ObservationProbabilityPlan &obs) {
+  const auto &op = obs.ops[obs.root];
+  if (op.kind != ObservationPlanOpKind::LogDensity ||
+      !exact_has_single_unweighted_trigger_state(plan)) return false;
+  const auto &outcome = plan.compiled_outcomes[plan.outcome_index_by_code[op.semantic_code]];
+  const auto &program = plan.compiled_math;
+  const auto &exec = program.roots[outcome.total_probability_root_id].execution;
+  return exec.kind == CompiledMathExecutionKind::SourceProduct &&
+         exec.source_product_ops.observed_leaves;
+}
 
 struct ExactResponseScheduleEntry {
   ObservationScheduleEntry observation;
@@ -82,6 +97,7 @@ struct ObservationLikelihoodSchedule {
   std::size_t trial_count{0U};
   std::size_t component_count{0U};
   bool direct_trial_values{false};
+  bool needs_reverse{false};
   const double *onset{nullptr};
   ExactTrialColumns ranked_columns;
   std::vector<ObservationScheduleGroup> groups;
@@ -522,7 +538,11 @@ inline void build_observation_likelihood_schedule(
           contribution_count.end(),
           [](const std::size_t count) { return count == 1U; });
 
+  schedule->needs_reverse = !schedule->direct_trial_values || !schedule->ranked_groups.empty();
   for (auto &group : schedule->groups) {
+    group.fused_score = schedule->direct_trial_values &&
+        can_accumulate_score(exact_plans[group.variant_index], *group.plan);
+    if (!group.fused_score) schedule->needs_reverse = true;
     const bool unit_weights = std::all_of(
         group.entries.begin(),
         group.entries.end(),
@@ -584,7 +604,7 @@ inline void evaluate_observation_likelihood_trial_values_lanes(
     const double min_ll,
     const int *ok,
     ObservationLikelihoodLaneWorkspace *lane_workspace,
-    double *trial_loglik) {
+    double *trial_loglik, double *score = nullptr) {
   const auto trial_count = schedule.trial_count;
   auto &scaled_sums = lane_workspace->scaled_sums;
   auto &denominator_loglik = lane_workspace->denominator_loglik;
@@ -602,6 +622,8 @@ inline void evaluate_observation_likelihood_trial_values_lanes(
   auto &interval_upper = lane_workspace->interval_upper;
   auto &values = workspace.group_values;
   const bool direct_trial_values = schedule.direct_trial_values;
+  const int columns = trusted_params.component_weight_start + component_mixture.weight_param_count;
+  if (score) std::fill_n(score, size_t(parameter_matrix.nrow) * columns, 0.);
   const bool overwrite_unmasked = direct_trial_values && ok == nullptr;
 
   if (!direct_trial_values) {
@@ -713,14 +735,16 @@ inline void evaluate_observation_likelihood_trial_values_lanes(
     if (lane_count == 0U) {
       return;
     }
-    evaluate_observation_lanes(
-        exact_plans,
-        direct_trial_values ? min_ll : R_NegInf,
-        group.variant_index,
-        *group.plan,
-        lanes,
-        &workspace,
-        &values);
+    double *gradient = group.fused_score ? score : nullptr;
+    evaluate_observation_lanes(exact_plans, direct_trial_values ? min_ll : R_NegInf,
+        group.variant_index, *group.plan, lanes, &workspace, &values, gradient);
+    if (gradient) {
+      for (size_t i = 0; i < lane_count; ++i) {
+        if (values[i] != min_ll && std::isfinite(values[i])) continue;
+        for (int j = 0; j < columns; ++j)
+          std::fill_n(gradient + lanes.row_offsets[i] + j * size_t(parameter_matrix.nrow), global_leaf_count, 0.);
+      }
+    }
     consume_values(lane_count, entries);
     active_entries.clear();
   };

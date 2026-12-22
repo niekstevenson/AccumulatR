@@ -90,6 +90,21 @@ Rcpp::List complexity_metrics_list(
       Rcpp::Named("total") = totals);
 }
 
+using namespace accumulatr::eval::detail;
+
+void evaluate(const NativeLikelihoodContext &ctx, const ObservationLikelihoodSchedule &schedule,
+              const ParamMatrixView &params, int columns, const int *ok, double min_ll,
+              ObservationLikelihoodLaneWorkspace &workspace, std::unique_ptr<gradient::Workspace> &work,
+              double *out, double *score) {
+  const TrustedParamMatrix weights(params.base, params.nrow, columns, ctx.component_mixture.weight_param_count);
+  evaluate_observation_likelihood_trial_values_lanes(ctx.component_mixture, ctx.exact_plans,
+      ctx.exact_leaf_row_offsets_by_variant, ctx.global_leaf_count, schedule, params,
+      weights, min_ll, ok, &workspace, out, score);
+  if (!score || !schedule.needs_reverse) return;
+  if (!work) work = std::make_unique<gradient::Workspace>();
+  gradient::evaluate(ctx, schedule, params, columns, ok, min_ll, out, score, *work);
+}
+
 void loglik_trials_context(
     const accumulatr::eval::detail::NativeLikelihoodContext &ctx,
     SEXP paramsSEXP,
@@ -115,27 +130,8 @@ void loglik_trials_context(
   const int *ok = Rf_isNull(okSEXP) ? nullptr : LOGICAL(okSEXP);
   const accumulatr::eval::detail::ParamMatrixView parameters(
       REAL(paramsSEXP), Rf_nrows(paramsSEXP), schedule.onset);
-  const accumulatr::eval::detail::TrustedParamMatrix weights(
-      parameters.base, parameters.nrow, Rf_ncols(paramsSEXP),
-      ctx.component_mixture.weight_param_count);
-  accumulatr::eval::detail::evaluate_observation_likelihood_trial_values_lanes(
-      ctx.component_mixture,
-      ctx.exact_plans,
-      ctx.exact_leaf_row_offsets_by_variant,
-      ctx.global_leaf_count,
-      schedule,
-      parameters,
-      weights,
-      min_ll,
-      ok,
-      &workspace,
-      out);
-  if (gradient) {
-    auto &work = lease.slot->gradient;
-    if (!work) work = std::make_unique<accumulatr::eval::detail::gradient::Workspace>();
-    accumulatr::eval::detail::gradient::evaluate(ctx, schedule, parameters, Rf_ncols(paramsSEXP),
-                                                ok, min_ll, out, gradient, *work);
-  }
+  evaluate(ctx, schedule, parameters, Rf_ncols(paramsSEXP), ok, min_ll, workspace,
+           lease.slot->gradient, out, gradient);
 }
 
 accumulatr::PreparedLikelihood *prepare_independent_race(SEXP context, SEXP data, int rows,
@@ -158,29 +154,18 @@ const accumulatr::LikelihoodAPI *prepared_likelihood_api() {
       [](const accumulatr::PreparedLikelihood *likelihood,
          accumulatr::LikelihoodWorkspace *workspace, const double *values,
          const int *ok, double *out) {
-        const auto &ctx = likelihood->context;
-        const accumulatr::eval::detail::ParamMatrixView parameters(
-            values, likelihood->parameter_rows, likelihood->schedule.onset, likelihood->factor_floor);
-        const accumulatr::eval::detail::TrustedParamMatrix weights(
-            values, likelihood->parameter_rows, likelihood->parameter_columns,
-            ctx.component_mixture.weight_param_count);
-        accumulatr::eval::detail::evaluate_observation_likelihood_trial_values_lanes(
-            ctx.component_mixture, ctx.exact_plans,
-            ctx.exact_leaf_row_offsets_by_variant, ctx.global_leaf_count,
-            likelihood->schedule, parameters, weights, likelihood->min_ll,
-            ok, &workspace->lanes, out);
+        evaluate(likelihood->context, likelihood->schedule,
+                 {values, likelihood->parameter_rows, likelihood->schedule.onset, likelihood->factor_floor},
+                 likelihood->parameter_columns, ok, likelihood->min_ll,
+                 workspace->lanes, workspace->gradient, out, nullptr);
       },
       [](const accumulatr::PreparedLikelihood *likelihood,
          accumulatr::LikelihoodWorkspace *workspace, const double *values,
          const int *ok, double *out, double *gradient) {
-        api.evaluate(likelihood, workspace, values, ok, out);
-        using namespace accumulatr::eval::detail;
-        if (!workspace->gradient) workspace->gradient = std::make_unique<gradient::Workspace>();
-        const ParamMatrixView parameters(values, likelihood->parameter_rows,
-                                         likelihood->schedule.onset, likelihood->factor_floor);
-        gradient::evaluate(likelihood->context, likelihood->schedule, parameters,
-                           likelihood->parameter_columns, ok, likelihood->min_ll,
-                           out, gradient, *workspace->gradient);
+        evaluate(likelihood->context, likelihood->schedule,
+                 {values, likelihood->parameter_rows, likelihood->schedule.onset, likelihood->factor_floor},
+                 likelihood->parameter_columns, ok, likelihood->min_ll,
+                 workspace->lanes, workspace->gradient, out, gradient);
       }};
   return &api;
 }
@@ -221,7 +206,9 @@ Rcpp::NumericVector loglik_context(SEXP contextSEXP,
 
 // [[Rcpp::export]]
 SEXP semantic_make_likelihood_context_prep_cpp(SEXP prepSEXP,
-                                               SEXP diagnosticsSEXP) {
+                                               SEXP diagnosticsSEXP, double gradient_rtol) {
+  if (!(gradient_rtol > 0 && gradient_rtol < 1))
+    Rcpp::stop("gradient_rtol must be between zero and one.");
   Rcpp::List prep(prepSEXP);
   const bool diagnostics = Rcpp::as<bool>(diagnosticsSEXP);
   auto ctx = accumulatr::eval::detail::build_native_likelihood_context(
@@ -230,6 +217,7 @@ SEXP semantic_make_likelihood_context_prep_cpp(SEXP prepSEXP,
   auto ptr = Rcpp::XPtr<accumulatr::eval::detail::NativeLikelihoodContext>(
       new accumulatr::eval::detail::NativeLikelihoodContext(std::move(ctx)),
       true);
+  ptr->gradient_rtol = gradient_rtol;
   ptr->workspace_pool->owner = ptr;
   return ptr;
 }

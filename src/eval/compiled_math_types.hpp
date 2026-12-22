@@ -70,6 +70,7 @@ struct CompiledMathSourceProductOps {
   semantic::Index offset{0};
   semantic::Index size{0};
   bool can_overflow{false};
+  bool observed_leaves{false};
 
   [[nodiscard]] bool empty() const noexcept {
     return size == 0;

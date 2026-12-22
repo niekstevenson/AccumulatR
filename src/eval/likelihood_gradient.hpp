@@ -132,15 +132,15 @@ inline void evaluate(const NativeLikelihoodContext &ctx, const ObservationLikeli
   const bool direct = schedule.direct_trial_values;
   const bool truncated = !schedule.truncated_trials.empty();
   const double floor = direct ? std::exp(min_ll) : 0;
-  std::fill_n(out, size, 0.);
   if (!direct) work.numerator.assign(schedule.trial_count, 0);
   if (truncated) {
     work.denominator.assign(schedule.trial_count, 0);
     work.normalization.assign(size, 0);
   }
   auto &tape = work.tape;
+  tape.relative_tolerance = ctx.gradient_rtol;
   auto trial = [&](int variant, const ExactVariantPlan &plan, const ParamMatrixView &p) {
-    work.terminal.clear();
+    work.integrals.clear();
     work.times.assign(plan.compiled_math.time_slot_count, {});
     work.times[int(CompiledMathTimeSlot::Infinity)] = {INFINITY};
     return Trial{{work, plan, p, ctx.exact_leaf_row_offsets_by_variant[variant].data(), leaves}};
@@ -157,6 +157,7 @@ inline void evaluate(const NativeLikelihoodContext &ctx, const ObservationLikeli
     t.accumulate(value, columns, out, direct);
   };
   for (const auto &g : schedule.groups) {
+    if (g.fused_score) continue;
     auto t = trial(g.variant_index, ctx.exact_plans[g.variant_index], matrix);
     for (const auto &e : g.entries) {
       if (!trial_is_selected(ok, e.trial_index)) continue;

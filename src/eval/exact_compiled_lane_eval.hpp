@@ -82,7 +82,7 @@ inline void evaluate_compiled_lane_root(
     const ExactVariantPlan &plan, semantic::Index root_id,
     CompiledLaneExecutor *executor, CompiledLaneFrame *frame,
     std::size_t lane_count, std::vector<double> *out,
-    std::size_t integral_depth);
+    std::size_t integral_depth, double *score = nullptr);
 
 inline void evaluate_compiled_lane_schedule(
     const ExactVariantPlan &plan,
@@ -113,7 +113,7 @@ inline void evaluate_compiled_lane_execution(
     CompiledLaneFrame *frame,
     std::size_t lane_count,
     std::vector<double> *out,
-    std::size_t integral_depth);
+    std::size_t integral_depth, double *score = nullptr);
 
 inline void evaluate_source_product_ops_lanes(
     const ExactVariantPlan &plan,
@@ -123,7 +123,7 @@ inline void evaluate_source_product_ops_lanes(
     const semantic::Index *lanes,
     const std::size_t lane_count,
     std::vector<double> *out,
-    const std::size_t scratch_depth) {
+    const std::size_t scratch_depth, double *score = nullptr) {
   const auto &program = plan.compiled_math;
   auto &scratch = executor->scratch(scratch_depth);
   if (lane_count == 0U) {
@@ -161,17 +161,9 @@ inline void evaluate_source_product_ops_lanes(
       times = scratch.times.data();
     }
     auto &source_values = evaluate_source_program_cached_lanes(
-        program,
-        op.source_product_program_id,
-        &executor->lanes,
-        frame,
-        lanes,
-        times,
-        lane_count,
-        op.fill_channel_mask,
-        op.cache_slot,
-        &executor->sources,
-        &scratch.source_values);
+        program, op.source_product_program_id, &executor->lanes, frame, lanes, times,
+        lane_count, score ? op.value_channel_mask : op.fill_channel_mask,
+        op.cache_slot, &executor->sources, &scratch.source_values, score);
     if (op_index == 0) {
       out->swap(source_lane_fill_storage(
           &source_values, op.value_channel_mask));
@@ -780,7 +772,7 @@ inline void evaluate_compiled_lane_execution(
     CompiledLaneFrame *frame,
     const std::size_t lane_count,
     std::vector<double> *out,
-    const std::size_t integral_depth) {
+    const std::size_t integral_depth, double *score) {
   if (execution.kind == CompiledMathExecutionKind::SourceProduct) {
     evaluate_source_product_ops_lanes(
         plan,
@@ -790,7 +782,7 @@ inline void evaluate_compiled_lane_execution(
         nullptr,
         lane_count,
         out,
-        integral_depth * 4U);
+        integral_depth * 4U, score);
   } else if (execution.kind == CompiledMathExecutionKind::SourceProductSum) {
     evaluate_source_product_terms(
         plan,
@@ -823,7 +815,7 @@ inline void evaluate_compiled_lane_root(
     CompiledLaneFrame *frame,
     const std::size_t lane_count,
     std::vector<double> *out,
-    const std::size_t integral_depth = 0U) {
+    const std::size_t integral_depth = 0U, double *score) {
   if (root_id == semantic::kInvalidIndex || lane_count == 0U) {
     out->assign(lane_count, 0.0);
     return;
@@ -831,7 +823,7 @@ inline void evaluate_compiled_lane_root(
   const auto &root = plan.compiled_math.roots[root_id];
   evaluate_compiled_lane_execution(plan, root,
       root.execution,
-      executor, frame, lane_count, out, integral_depth);
+      executor, frame, lane_count, out, integral_depth, score);
 }
 
 } // namespace detail

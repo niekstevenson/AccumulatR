@@ -28,13 +28,24 @@ inline double integration_coordinate(double t, double origin, bool tail) {
   return std::isinf(x) ? 1.0 : x / (1.0 + x);
 }
 
+// Nodes at or below this distance from the pole map to infinite time.
+inline constexpr double kReciprocalLimit = 1.0 / std::numeric_limits<double>::max();
+
+inline double integration_denominator(double u) {
+  return std::signbit(u) ? -u : 1.0 - u;
+}
+
 inline double transformed_density(double value, double u) {
-  const double inverse = 1.0 / (u < 0.0 ? -u : 1.0 - u);
+  const double d = integration_denominator(u);
+  if (d <= kReciprocalLimit) return 0.0;
+  const double inverse = 1.0 / d;
   return (value * inverse) * inverse;
 }
 
 inline double elapsed_time(double u) {
-  return u < 0.0 ? (1.0 + u) / -u : u / (1.0 - u);
+  const double d = integration_denominator(u);
+  if (d <= kReciprocalLimit) return std::numeric_limits<double>::infinity();
+  return (std::signbit(u) ? 1.0 + u : u) / d;
 }
 
 // Beyond this ratio the first nodes of a 21-point embedded pair can

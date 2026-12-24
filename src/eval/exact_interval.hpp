@@ -241,8 +241,7 @@ inline void integrate_response_lanes(
       for (std::size_t position = 0U; position < count; ++position) {
         const auto source = source_lanes[position];
         if (upper[source] == std::numeric_limits<double>::infinity()) {
-          const double v = -times[position];
-          const double elapsed = (1.0 - v) / v;
+          const double elapsed = elapsed_time(times[position]);
           workspace->mapped_times[position] = lower[source] +
               (scales ? scales[source] * elapsed : elapsed);
         } else {
@@ -256,9 +255,8 @@ inline void integrate_response_lanes(
       for (std::size_t position = 0U; position < count; ++position) {
         const auto source = source_lanes[position];
         if (upper[source] == std::numeric_limits<double>::infinity()) {
-          const double inverse = -1.0 / times[position];
           const double value = scales ? scales[source] * values[position] : values[position];
-          values[position] = (value * inverse) * inverse;
+          values[position] = transformed_density(value, times[position]);
         }
       }
     }

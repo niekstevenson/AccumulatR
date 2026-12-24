@@ -84,6 +84,7 @@ inline void build_exact_plan_cache(
     plans->push_back(
         make_exact_variant_plan(
             std::move(evaluation_program),
+            variant.model.outcomes,
             n_outcome_codes,
             complexity_metrics_by_variant == nullptr ? nullptr : &metrics));
     if (complexity_metrics_by_variant != nullptr) {

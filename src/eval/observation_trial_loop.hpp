@@ -240,101 +240,88 @@ inline Rcpp::NumericVector evaluate_response_probabilities_cached(
     const std::size_t n_outcomes,
     const std::size_t global_leaf_count,
     SEXP paramsSEXP,
-    ObservationLaneWorkspace *workspace) {
-  const auto n_trials =
-      static_cast<std::size_t>(Rf_nrows(paramsSEXP)) / global_leaf_count;
+    ObservationLikelihoodLaneWorkspace &work) {
+  const std::size_t n = Rf_nrows(paramsSEXP) / global_leaf_count;
+  Rcpp::NumericVector probability(n_outcomes + 1);
+  if (!n || !n_outcomes) return probability;
 
-  Rcpp::NumericVector probability(static_cast<R_xlen_t>(n_outcomes));
-  if (n_trials == 0U || n_outcomes == 0U) {
-    return probability;
-  }
+  const TrustedParamMatrix params(REAL(paramsSEXP), Rf_nrows(paramsSEXP), Rf_ncols(paramsSEXP),
+                                  component_mixture.weight_param_count);
+  const ParamMatrixView matrix(params.base, params.nrow);
+  const auto &codes = component_mixture.present_component_codes;
+  auto &weights = work.latent_weights;
+  auto &lanes = work.observation_lanes;
+  auto &values = work.observation.group_values;
+  auto &visible = work.scaled_sums;
+  auto &sums = work.denominator_scaled_sums;
+  auto &lane_weights = work.component_weights;
 
-  const TrustedParamMatrix trusted_params(
-      REAL(paramsSEXP), Rf_nrows(paramsSEXP), Rf_ncols(paramsSEXP),
-      component_mixture.weight_param_count);
-  const ParamMatrixView parameter_matrix(REAL(paramsSEXP), Rf_nrows(paramsSEXP));
-  workspace->begin();
-  auto &groups = workspace->groups;
-  auto &values = workspace->group_values;
-  auto &weights = workspace->component_weights;
-
-  const auto flush_group = [&](ObservationLaneGroup *group) {
-    if (group->lanes.empty()) {
-      return;
+  // All outcomes in a component share the same trial rows and mixture weights.
+  for (std::size_t start = 0; start < n; start += kExactLaneTileSize) {
+    const auto count = std::min(n - start, kExactLaneTileSize);
+    weights.resize(count * codes.size());
+    for (std::size_t i = 0; i < count; ++i) {
+      resolve_component_weights(component_mixture, params, (start + i) * global_leaf_count,
+                                &work.component_weights);
+      std::copy_n(work.component_weights.begin(), codes.size(), weights.begin() + i * codes.size());
     }
-    evaluate_observation_lane_group(
-        exact_plans,
-        std::log(1e-10),
-        *group,
-        parameter_matrix,
-        workspace,
-        &values);
-    for (std::size_t lane_index = 0U;
-         lane_index < group->lanes.size();
-         ++lane_index) {
-      const double value = values[lane_index];
-      if (std::isfinite(value) && value > 0.0) {
-        probability[static_cast<R_xlen_t>(
-            group->destination_indices[lane_index])] +=
-            group->component_weights[lane_index] * value;
+    for (std::size_t j = 0; j < codes.size(); ++j) {
+      const auto variant = exact_variant_index_by_component_code[codes[j]];
+      const auto &component = component_plans_by_code[codes[j]];
+      const auto &offsets = exact_leaf_row_offsets_by_variant[variant];
+      lanes.clear();
+      lane_weights.clear();
+      for (std::size_t i = 0; i < count; ++i) {
+        const double w = weights[i * codes.size() + j];
+        if (w <= 0) continue;
+        lane_weights.push_back(w);
+        lanes.emplace_back(offsets.data(), (start + i) * global_leaf_count, NA_REAL);
       }
-    }
-    group->clear();
-  };
-
-  for (std::size_t trial_index = 0; trial_index < n_trials; ++trial_index) {
-    const auto full_start_row =
-        static_cast<int>(trial_index * global_leaf_count);
-    resolve_component_weights(
-        component_mixture,
-        trusted_params,
-        full_start_row,
-        &weights);
-    for (std::size_t choice_index = 0;
-         choice_index < component_mixture.present_component_codes.size();
-         ++choice_index) {
-      const auto component_code =
-          component_mixture.present_component_codes[choice_index];
-      if (!(weights[choice_index] > 0.0)) {
-        continue;
-      }
-      const auto variant_index = exact_variant_index_by_component_code[
-          static_cast<std::size_t>(component_code)];
-      const auto &component_plan =
-          component_plans_by_code[static_cast<std::size_t>(component_code)];
-      const auto &leaf_offsets = exact_leaf_row_offsets_by_variant[
-          static_cast<std::size_t>(variant_index)];
-
-      for (std::size_t observed_pos = 1U;
-           observed_pos <= n_outcomes;
-           ++observed_pos) {
-        const auto observed_code =
-            static_cast<semantic::Index>(observed_pos);
-        const auto state_code =
-            missing_rt_observation_state_code(component_plan, observed_code);
-        const auto &plan =
-            observation_probability_plan_for_state(component_plan, state_code);
-        auto &group = find_observation_lane_group(
-            &groups, variant_index, plan);
-        group.lanes.emplace_back(
-            leaf_offsets.data(), full_start_row, NA_REAL);
-        group.destination_indices.push_back(observed_pos - 1U);
-        group.component_weights.push_back(weights[choice_index]);
-        if (group.lanes.size() == kExactLaneTileSize) {
-          flush_group(&group);
+      const auto size = lanes.size();
+      if (!size) continue;
+      const auto evaluate = [&](const ObservationProbabilityPlan &plan) {
+        evaluate_observation_lanes(exact_plans, R_NegInf, variant, plan, lanes.view(matrix),
+                                   &work.observation, &values);
+      };
+      visible.resize(size * n_outcomes);
+      sums.assign(size, 0.);
+      for (std::size_t k = 0; k < n_outcomes; ++k) {
+        const auto state = missing_rt_observation_state_code(component, k + 1);
+        evaluate(observation_probability_plan_for_state(component, state));
+        for (std::size_t i = 0; i < size; ++i) {
+          visible[k * size + i] = values[i];
+          sums[i] += values[i];
         }
       }
+
+      // Reuse the visible sum when the likelihood takes its complement.
+      const auto &none = observation_probability_plan_for_state(
+          component, missing_all_observation_state_code());
+      const auto &root = none.ops[none.root];
+      if (root.kind == ObservationPlanOpKind::Complement) {
+        for (std::size_t i = 0; i < size; ++i) values[i] = std::max(0., 1. - sums[i]);
+      } else if (root.kind == ObservationPlanOpKind::Constant) {
+        values.assign(size, root.constant);
+      } else {
+        evaluate(none);
+      }
+
+      // Keep the smaller mass to avoid cancellation. Normalize before
+      // averaging so the result is independent of the batch boundaries.
+      for (std::size_t i = 0; i < size; ++i) {
+        if (sums[i] < values[i]) {
+          probability[n_outcomes] += lane_weights[i] * (1. - sums[i]);
+        } else {
+          probability[n_outcomes] += lane_weights[i] * values[i];
+          if (sums[i] > 0) lane_weights[i] *= (1. - values[i]) / sums[i];
+        }
+      }
+      for (std::size_t k = 0; k < n_outcomes; ++k)
+        for (std::size_t i = 0; i < size; ++i)
+          probability[k] += lane_weights[i] * visible[k * size + i];
     }
   }
-
-  for (auto &group : groups) {
-    flush_group(&group);
-  }
-
-  const double inv_trials = 1.0 / static_cast<double>(n_trials);
-  for (R_xlen_t i = 0; i < probability.size(); ++i) {
-    probability[i] *= inv_trials;
-  }
+  for (auto &value : probability) value /= n;
   return probability;
 }
 

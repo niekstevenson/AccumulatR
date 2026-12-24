@@ -309,7 +309,7 @@ inline ObservationProbabilityPlan make_missing_all_probability_plan(
   if (terminal.guaranteed_completion) {
     return make_weighted_probability_plan(component_plan.missing_branches);
   }
-  if (terminal.direct_leaf_race) {
+  if (terminal.direct_leaf_race || !terminal.silent_states.empty()) {
     if (component_plan.missing_branches.empty()) return make_no_response_probability_plan();
     auto plan = make_weighted_probability_plan(component_plan.missing_branches);
     ObservationPlanOp no_response;
@@ -604,59 +604,30 @@ inline std::vector<ComponentObservationPlan> build_component_observation_plans(
         }
       }
 
-      bool map_missing = false;
+      const auto &mapping = semantic_outcome.mapping;
       semantic::Index mapped_code = semantic::kInvalidIndex;
-      if (options.containsElementNamed("map_outcome_to") &&
-          !Rf_isNull(options["map_outcome_to"])) {
-        if (TYPEOF(options["map_outcome_to"]) != STRSXP) {
-          throw std::runtime_error("map_outcome_to must be character or NA");
+      if (!mapping.observed_label.empty()) {
+        const auto mapped_it = outcome_code_by_label.find(mapping.observed_label);
+        if (mapped_it == outcome_code_by_label.end()) {
+          throw std::runtime_error(
+              "map_outcome_to refers to unknown observed label '" + mapping.observed_label + "'");
         }
-        Rcpp::CharacterVector target(options["map_outcome_to"]);
-        if (target.size() > 0 && STRING_ELT(target, 0) == NA_STRING) {
-          map_missing = true;
-        } else if (target.size() > 0) {
-          const auto mapped_label = Rcpp::as<std::string>(target[0]);
-          const auto mapped_it = outcome_code_by_label.find(mapped_label);
-          if (mapped_it == outcome_code_by_label.end()) {
-            throw std::runtime_error(
-                "map_outcome_to refers to unknown observed label '" +
-                mapped_label + "'");
-          }
-          mapped_code = mapped_it->second;
-        }
+        mapped_code = mapped_it->second;
       }
 
-      for (auto &branch : branches) {
+      for (const auto &branch : branches) {
         if (!std::isfinite(branch.second.weight) || !(branch.second.weight > 0.0)) {
           continue;
         }
 
-        semantic::Index observed_code = branch.first;
-        if (map_missing) {
+        if (mapping.maps_to_missing) {
           plan.missing_branches.push_back(branch.second);
-          observed_code = semantic::kInvalidIndex;
-          branch.second.rt_kind = ObservedRtKind::Missing;
-        } else if (mapped_code != semantic::kInvalidIndex) {
-          observed_code = mapped_code;
-        }
-
-        if (observed_code == semantic::kInvalidIndex) {
           continue;
         }
-
-        if (branch.second.rt_kind == ObservedRtKind::Keep) {
-          append_branch(
-              &plan.keep_by_code,
-              observed_code,
-              branch.second,
-              &plan.finite_observed_branches);
-        } else {
-          append_branch(
-              &plan.missing_rt_by_code,
-              observed_code,
-              branch.second,
-              &plan.finite_observed_branches);
-        }
+        auto &buckets = branch.second.rt_kind == ObservedRtKind::Keep
+            ? plan.keep_by_code : plan.missing_rt_by_code;
+        append_branch(&buckets, mapped_code == semantic::kInvalidIndex ? branch.first : mapped_code,
+                      branch.second, &plan.finite_observed_branches);
       }
     }
   }

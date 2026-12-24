@@ -6,18 +6,22 @@
 namespace accumulatr::eval::detail::gradient {
 
 struct Trial : Evaluator {
+  [[gnu::always_inline]] Value trigger_weight(const ExactCompiledTriggerState &state) {
+    Value weight = 1;
+    for (int j = 0; j < state.weight_terms.size; ++j) {
+      const auto &term = plan.trigger_state_table.weight_terms[state.weight_terms.offset + j];
+      const Value q = param(term.leaf_index, 0);
+      weight = tape.mul(weight, term.shared_started ? tape.complement(q) : q);
+    }
+    return weight;
+  }
+
   Value event(int id, Time time, int depth = 0) {
     times[0] = time;
     Value sum;
-    const auto &table = plan.trigger_state_table;
-    for (const auto &state : table.states) {
+    for (const auto &state : plan.trigger_state_table.states) {
       started = exact_compiled_trigger_shared_started(plan, state);
-      Value weight = 1;
-      for (int j = 0; j < state.weight_terms.size; ++j) {
-        const auto &term = table.weight_terms[state.weight_terms.offset + j];
-        const Value q = param(term.leaf_index, 0);
-        weight = tape.mul(weight, term.shared_started ? tape.complement(q) : q);
-      }
+      const auto weight = trigger_weight(state);
       sum = tape.add(sum, tape.mul(weight, root(id, depth)));
     }
     return sum;
@@ -25,6 +29,12 @@ struct Trial : Evaluator {
 
   Value no_response() {
     if (plan.no_response.guaranteed_completion) return 0;
+    if (!plan.no_response.silent_states.empty()) {
+      Value sum;
+      for (const auto &state : plan.no_response.silent_states)
+        sum = tape.add(sum, trigger_weight(state));
+      return sum;
+    }
     const auto &p = *plan.geometry;
     Value result = 1;
     for (int j = 0; j < p.layout.n_triggers; ++j)

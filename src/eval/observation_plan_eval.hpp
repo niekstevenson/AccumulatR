@@ -15,63 +15,17 @@
 namespace accumulatr::eval {
 namespace detail {
 
-struct ObservationLaneGroup {
-  ObservationLaneGroup(const semantic::Index variant_index_,
-                       const ObservationProbabilityPlan *plan_)
-      : variant_index(variant_index_), plan(plan_) {}
-
-  void clear() {
-    lanes.clear();
-    destination_indices.clear();
-    component_weights.clear();
-  }
-
-  void reserve(const std::size_t size) {
-    lanes.reserve(size);
-    destination_indices.reserve(size);
-    component_weights.reserve(size);
-  }
-
-  semantic::Index variant_index{semantic::kInvalidIndex};
-  const ObservationProbabilityPlan *plan{nullptr};
-  ObservationLaneBatch lanes;
-  std::vector<std::size_t> destination_indices;
-  std::vector<double> component_weights;
-};
-
 struct ObservationLaneWorkspace {
   explicit ObservationLaneWorkspace(const std::size_t plan_count)
       : exact_workspaces(plan_count) {}
-
-  void begin() {
-    for (auto &group : groups) {
-      group.clear();
-    }
-  }
 
   ExactStepLaneWorkspacePool exact_workspaces;
   std::vector<double> exact_values;
   std::vector<double> op_values;
   std::vector<double> reduction_values;
-  std::vector<ObservationLaneGroup> groups;
   std::vector<double> group_values;
-  std::vector<double> component_weights;
   ProbabilityLaneGroups probability_groups;
 };
-
-inline ObservationLaneGroup &find_observation_lane_group(
-    std::vector<ObservationLaneGroup> *groups,
-    const semantic::Index variant_index,
-    const ObservationProbabilityPlan &plan) {
-  for (auto &group : *groups) {
-    if (group.variant_index == variant_index && group.plan == &plan) {
-      return group;
-    }
-  }
-  groups->emplace_back(variant_index, &plan);
-  groups->back().reserve(kExactLaneTileSize);
-  return groups->back();
-}
 
 inline void finish_log_density_lanes(
     const double *density,
@@ -162,7 +116,16 @@ inline void evaluate_observation_lanes(
       break;
     }
     case ObservationPlanOpKind::NoResponseProbability:
-      exact_terminal_no_response_probability_lanes(exact_plan, lanes, values);
+      if (exact_plan.no_response.silent_states.empty()) {
+        exact_terminal_no_response_probability_lanes(exact_plan, lanes, values);
+      } else {
+        std::fill_n(values, lane_count, 0.0);
+        auto &weights = exact_workspace.trigger_weights;
+        for (const auto &state : exact_plan.no_response.silent_states) {
+          exact_compiled_trigger_state_weights_lanes(exact_plan, lanes, lane_count, state, &weights);
+          for (std::size_t i = 0; i < lane_count; ++i) values[i] += weights[i];
+        }
+      }
       break;
     case ObservationPlanOpKind::WeightedSum:
       if (op.value_kind == ObservationPlanValueKind::Log) {
@@ -246,23 +209,6 @@ inline void evaluate_observation_lanes(
     }
     }
   }
-}
-
-inline void evaluate_observation_lane_group(
-    const std::vector<ExactVariantPlan> &exact_plans,
-    const double min_ll,
-    const ObservationLaneGroup &group,
-    const ParamMatrixView &parameter_matrix,
-    ObservationLaneWorkspace *workspace,
-    std::vector<double> *out) {
-  evaluate_observation_lanes(
-      exact_plans,
-      min_ll,
-      group.variant_index,
-      *group.plan,
-      group.lanes.view(parameter_matrix),
-      workspace,
-      out);
 }
 
 } // namespace detail

@@ -32,7 +32,16 @@ inline bool first_leaf_always_wins(const ExactVariantBuildState &plan) {
   return std::all_of(covered.begin(), covered.end(), [](bool value) { return value; });
 }
 
-inline bool guaranteed_outcome_completion(const ExactVariantBuildState &plan) {
+inline ExactTerminalNoResponsePlan compile_terminal_no_response_plan(
+    const ExactVariantBuildState &plan,
+    const std::vector<semantic::OutcomeSpec> &outcomes) {
+  if (first_leaf_always_wins(plan)) {
+    const auto &leaves = plan.program.leaf_descriptors;
+    return {true, std::any_of(leaves.begin(), leaves.end(), [](const auto &leaf) {
+      return leaf.trigger_index == semantic::kInvalidIndex;
+    }), {}};
+  }
+  ExactTerminalNoResponsePlan terminal;
   using semantic::ExprKind;
   using semantic::Index;
   // Ordered so conjunction takes the minimum and disjunction the maximum.
@@ -42,7 +51,12 @@ inline bool guaranteed_outcome_completion(const ExactVariantBuildState &plan) {
   std::vector<Completion> sources(plan.source_count);
   std::vector<Completion> expressions(plan.expr_kernels.size());
 
-  // Different outcomes may guarantee completion in different trigger states.
+  const auto no_visible_outcome = [&] {
+    for (std::size_t i = 0; i < outcomes.size(); ++i)
+      if (!outcomes[i].mapping.maps_to_missing && expressions[program.outcome_expr_root[i]] != Never)
+        return false;
+    return true;
+  };
   for (const auto &state : table.states) {
     std::fill(sources.begin(), sources.end(), Unset);
     const auto source = [&](auto &&self, Index id) -> Completion {
@@ -80,7 +94,7 @@ inline bool guaranteed_outcome_completion(const ExactVariantBuildState &plan) {
       return std::find(required.begin(), required.end(), a) != required.end();
     };
     for (auto root : program.outcome_expr_root) absent[root] = true;
-    for (;;) {
+    for (bool initial = true;; initial = false) {
       for (std::size_t i = 0; i < plan.expr_kernels.size(); ++i) {
         const auto &node = plan.expr_kernels[i];
         auto &result = expressions[i];
@@ -114,6 +128,12 @@ inline bool guaranteed_outcome_completion(const ExactVariantBuildState &plan) {
           result = Maybe;
           break;
         }
+      }
+      // Before assuming any event order, a state with no possible visible
+      // outcome contributes its full weight, even if a hidden event finishes.
+      if (initial && table.states.size() > 1 && no_visible_outcome()) {
+        terminal.silent_states.push_back(state);
+        break;
       }
       // Propagate absence down disjunctions and through conjunctions
       // with just one unresolved requirement. Never branch on an order.
@@ -178,22 +198,13 @@ inline bool guaranteed_outcome_completion(const ExactVariantBuildState &plan) {
       } while (changed);
       for (std::size_t i = 0; i < expressions.size(); ++i)
         if (!reachable[i] && expressions[i] == Always) contradiction = true;
-      if (!contradiction) return false;
+      if (!contradiction) return {};
       break;
     }
   }
-  return true;
-}
-
-inline ExactTerminalNoResponsePlan compile_terminal_no_response_plan(
-    const ExactVariantBuildState &plan) {
-  if (first_leaf_always_wins(plan)) {
-    const auto &leaves = plan.program.leaf_descriptors;
-    return {true, std::any_of(leaves.begin(), leaves.end(), [](const auto &leaf) {
-      return leaf.trigger_index == semantic::kInvalidIndex;
-    })};
-  }
-  return {false, guaranteed_outcome_completion(plan)};
+  if (terminal.silent_states.size() == table.states.size()) return {};
+  terminal.guaranteed_completion = terminal.silent_states.empty();
+  return terminal;
 }
 
 inline semantic::Index compile_outcome_probability_root(

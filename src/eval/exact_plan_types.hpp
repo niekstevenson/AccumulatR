@@ -41,6 +41,7 @@ struct ExactCompiledOutcomePlan {
 struct ExactTerminalNoResponsePlan {
   bool direct_leaf_race{false};
   bool guaranteed_completion{false};
+  std::vector<ExactCompiledTriggerState> silent_states;
 };
 
 struct ExactExprDistributionKey {

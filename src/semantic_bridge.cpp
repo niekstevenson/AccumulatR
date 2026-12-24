@@ -297,5 +297,5 @@ SEXP semantic_response_probabilities_context_cpp(SEXP contextSEXP,
       ctx.outcome_count,
       ctx.global_leaf_count,
       paramsSEXP,
-      &workspace.observation);
+      workspace);
 }

@@ -560,11 +560,12 @@ response_probabilities <- function(context, parameters, include_na = TRUE) {
     context$cpp,
     parameters
   ))
-  result <- stats::setNames(probability, context$outcome_labels)
+  labels <- context$outcome_labels
+  missing <- probability[length(labels) + 1L]
+  result <- stats::setNames(probability[seq_along(labels)], labels)
   result <- result[intersect(names(result), context$observed_outcome_labels)]
-  residual <- 1.0 - sum(result)
-  if (include_na && residual > .Machine$double.eps) {
-    result["NA"] <- residual
+  if (include_na && missing > .Machine$double.eps) {
+    result["NA"] <- missing
   }
   result
 }

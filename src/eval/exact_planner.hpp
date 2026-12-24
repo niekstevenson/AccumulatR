@@ -52,18 +52,35 @@ inline ExactVariantPlan finish_exact_variant_plan(ExactVariantBuildState build,
 
 inline ExactVariantPlan make_exact_variant_plan(
     runtime::ExactEvaluationProgram program,
+    const std::vector<semantic::OutcomeSpec> &outcomes,
     const std::size_t n_outcome_codes,
     ExactComplexityMetrics *complexity_metrics = nullptr) {
   std::vector<semantic::Index> first_competitors;
   auto canonical = ExactExprCanonicalizer(program).run(first_competitors);
   auto build = initialize_exact_variant_plan(std::move(canonical), n_outcome_codes,
                                              complexity_metrics, first_competitors);
-  build.no_response = compile_terminal_no_response_plan(build);
+  build.no_response = compile_terminal_no_response_plan(build, outcomes);
   // Later ranks use the original competitors retained in the model geometry.
   build.compiled_outcomes = compile_exact_outcome_plans(&build, first_competitors.empty()
       ? build.program.outcome_competitor_expr_roots : first_competitors);
   compile_finite_response_distribution_roots(&build);
-  return finish_exact_variant_plan(std::move(build));
+  auto plan = finish_exact_variant_plan(std::move(build));
+  // Compile integral reductions for the original offsets, then omit silent
+  // states from all race evaluations. Their weights enter missing mass once.
+  const auto &silent = plan.no_response.silent_states;
+  if (!silent.empty()) {
+    auto &states = plan.trigger_state_table.states;
+    auto next = silent.begin();
+    auto out = states.begin();
+    for (const auto &state : states) {
+      if (next != silent.end() && state.shared_started_offset == next->shared_started_offset)
+        ++next;
+      else
+        *out++ = state;
+    }
+    states.erase(out, states.end());
+  }
+  return plan;
 }
 
 } // namespace detail
